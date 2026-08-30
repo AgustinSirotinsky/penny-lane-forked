@@ -1,0 +1,218 @@
+#define _POSIX_C_SOURCE 200112L
+#define _GNU_SOURCE
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <utils/utils.h>
+#include <string.h>
+
+t_config* iniciar_config(char* archivo) {
+    t_config* nuevo_config = config_create(archivo);
+    if (nuevo_config == NULL) {
+        perror("Fallo al cargar el CONFIG");
+        exit(EXIT_FAILURE);
+    }
+    return nuevo_config;
+}
+
+int crear_conexion(char* ip, char* puerto, t_log* logger) {
+    struct addrinfo hints, *server_info = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (puerto == NULL || getaddrinfo(ip, puerto, &hints, &server_info) != 0 || server_info == NULL) {
+        log_error(logger, "Error al resolver la dirección (getaddrinfo) para IP %s, Puerto %s",
+                  ip ? ip : "NULL", puerto ? puerto : "NULL");
+        return -1;
+    }
+
+    int socket_cliente = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
+    if (socket_cliente == -1) {
+        log_error(logger, "Hubo un error al crear el socket");
+        freeaddrinfo(server_info);
+        return -1;
+    }
+
+    if (connect(socket_cliente, server_info->ai_addr, server_info->ai_addrlen) == -1) {
+        log_error(logger, "Hubo un error al conectarse al servidor %s:%s",
+                  ip ? ip : "NULL", puerto ? puerto : "NULL");
+        freeaddrinfo(server_info);
+        close(socket_cliente);
+        return -1;
+    }
+
+    freeaddrinfo(server_info);
+    return socket_cliente;
+}
+
+int iniciar_servidor(char* puerto, t_log* un_log, char* mensaje_server) {
+    int socket_servidor;
+    struct addrinfo hints, *servinfo = NULL;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    if (puerto == NULL || getaddrinfo(NULL, puerto, &hints, &servinfo) != 0 || servinfo == NULL) {
+        log_error(un_log, "Error al resolver la dirección local para puerto %s", puerto ? puerto : "NULL");
+        return -1;
+    }
+
+    socket_servidor = socket(servinfo->ai_family, servinfo->ai_socktype, servinfo->ai_protocol);
+    if (socket_servidor == -1) {
+        log_error(un_log, "Error al crear el socket de escucha del servidor");
+        freeaddrinfo(servinfo);
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    if (bind(socket_servidor, servinfo->ai_addr, servinfo->ai_addrlen) == -1) {
+        log_error(un_log, "Hay un fallo en el bind en el puerto %s", puerto ? puerto : "NULL");
+        freeaddrinfo(servinfo);
+        close(socket_servidor);
+        return -1;
+    }
+    listen(socket_servidor, SOMAXCONN);
+
+    freeaddrinfo(servinfo);
+    log_trace(un_log, "Server: %s", mensaje_server);
+    return socket_servidor;
+}
+
+int esperar_cliente(int socket_servidor, t_log* un_log, char* mensaje) {
+    int socket_cliente = accept(socket_servidor, NULL, NULL);
+    log_debug(un_log, "Se conecto un cliente! : %s", mensaje);
+    return socket_cliente;
+}
+
+void liberar_conexion(int socket_conexion) {
+    close(socket_conexion);
+}
+
+void enviar_handshake(int socket_conexion, t_modulo tipo) {
+    int32_t handshake = 1;
+    int32_t id_modulo = (int32_t) tipo;
+
+    send(socket_conexion, &handshake, sizeof(int32_t), 0);
+
+    int32_t respuesta;
+    recv(socket_conexion, &respuesta, sizeof(int32_t), MSG_WAITALL);
+
+    if (respuesta == 0) {
+        send(socket_conexion, &id_modulo, sizeof(int32_t), 0);
+    }
+}
+
+int32_t handshake_servidor_id(int socket_conexion, int32_t id) {
+    int32_t handshake;
+    int32_t resultOk = 0;
+    int32_t resultError = -1;
+
+    recv(socket_conexion, &handshake, sizeof(int32_t), MSG_WAITALL);
+    if (handshake == 1) {
+        send(socket_conexion, &resultOk, sizeof(int32_t), 0);
+    } else {
+        send(socket_conexion, &resultError, sizeof(int32_t), 0);
+    }
+    recv(socket_conexion, &id, sizeof(int32_t), MSG_WAITALL);
+    return id;
+}
+
+void* serializar_paquete(t_paquete* paquete, int bytes) {
+    void* magic = malloc(bytes);
+    int desplazamiento = 0;
+
+    memcpy(magic + desplazamiento, &(paquete->codigo_operacion), sizeof(int));
+    desplazamiento += sizeof(int);
+    memcpy(magic + desplazamiento, &(paquete->buffer->size), sizeof(int));
+    desplazamiento += sizeof(int);
+    memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
+    desplazamiento += paquete->buffer->size;
+
+    return magic;
+}
+
+void crear_buffer(t_paquete* paquete) {
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 0;
+    paquete->buffer->stream = NULL;
+}
+
+t_paquete* crear_paquete(void) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PAQUETE;
+    crear_buffer(paquete);
+    return paquete;
+}
+
+void agregar_a_paquete(t_paquete* paquete, void* valor, int tamanio) {
+    paquete->buffer->stream = realloc(paquete->buffer->stream,
+                                      paquete->buffer->size + tamanio + sizeof(int));
+    memcpy(paquete->buffer->stream + paquete->buffer->size, &tamanio, sizeof(int));
+    memcpy(paquete->buffer->stream + paquete->buffer->size + sizeof(int), valor, tamanio);
+    paquete->buffer->size += tamanio + sizeof(int);
+}
+
+void enviar_paquete(t_paquete* paquete, int socket_cliente) {
+    int bytes = paquete->buffer->size + 2 * sizeof(int);
+    void* a_enviar = serializar_paquete(paquete, bytes);
+    send(socket_cliente, a_enviar, bytes, 0);
+    free(a_enviar);
+}
+
+void enviar_mensaje(char* mensaje, int socket_cliente) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = MENSAJE;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = strlen(mensaje) + 1;
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+    memcpy(paquete->buffer->stream, mensaje, paquete->buffer->size);
+
+    int bytes = paquete->buffer->size + 2 * sizeof(int);
+    void* a_enviar = serializar_paquete(paquete, bytes);
+    send(socket_cliente, a_enviar, bytes, 0);
+
+    free(a_enviar);
+    eliminar_paquete(paquete);
+}
+
+void eliminar_paquete(t_paquete* paquete) {
+    free(paquete->buffer->stream);
+    free(paquete->buffer);
+    free(paquete);
+}
+
+t_buffer* recibir_buffer(int socket_cliente) {
+    t_buffer* buffer = malloc(sizeof(t_buffer));
+
+    if (recv(socket_cliente, &(buffer->size), sizeof(int), MSG_WAITALL) > 0) {
+        if (buffer->size > 0) {
+            buffer->stream = malloc(buffer->size);
+            if (recv(socket_cliente, buffer->stream, buffer->size, MSG_WAITALL) <= 0) {
+                free(buffer->stream);
+                free(buffer);
+                return NULL;
+            }
+        } else {
+            buffer->stream = NULL;
+        }
+        return buffer;
+    }
+    free(buffer);
+    return NULL;
+}
+
+void eliminar_buffer(t_buffer* buffer) {
+    if (buffer) {
+        if (buffer->stream) free(buffer->stream);
+        free(buffer);
+    }
+}
