@@ -1,0 +1,72 @@
+#ifndef UTILS_H_
+#define UTILS_H_
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <commons/string.h>
+#include <commons/log.h>
+#include <commons/config.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <commons/collections/list.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <readline/readline.h>
+
+// Códigos de operación del protocolo. Compartido entre todos los módulos.
+// Cada integrante agrega los que necesite.
+typedef enum {
+    ERROR,
+    MENSAJE,
+    PAQUETE
+} op_code;
+
+// Identificador del módulo que se conecta (se envía en el handshake).
+typedef enum {
+    PLANIFICADOR,
+    PLACA,
+    STORAGE,
+    CORE
+} t_modulo;
+
+// --- Serialización ---
+typedef struct {
+    int size;
+    void* stream;
+} t_buffer;
+
+typedef struct {
+    op_code codigo_operacion;
+    t_buffer* buffer;
+} t_paquete;
+
+// --- Config / logger ---
+t_config* iniciar_config(char* archivo);
+
+// --- Sockets ---
+int  crear_conexion(char* ip, char* puerto, t_log* logger);
+int  iniciar_servidor(char* puerto, t_log* un_log, char* mensaje_server);
+int  esperar_cliente(int socket_servidor, t_log* un_log, char* mensaje);
+void liberar_conexion(int socket_conexion);
+
+// --- Handshake ---
+void    enviar_handshake(int socket_conexion, t_modulo tipo);
+int32_t handshake_servidor_id(int socket_conexion, int32_t id);
+
+// --- Paquetes ---
+t_paquete* crear_paquete(void);
+void       agregar_a_paquete(t_paquete* paquete, void* valor, int tamanio);
+void       enviar_paquete(t_paquete* paquete, int socket_cliente);
+void       eliminar_paquete(t_paquete* paquete);
+void       enviar_mensaje(char* mensaje, int socket_cliente);
+void*      serializar_paquete(t_paquete* paquete, int bytes);
+
+// --- Recepción ---
+t_buffer* recibir_buffer(int socket_cliente);
+void      eliminar_buffer(t_buffer* buffer);
+
+#endif
