@@ -1,6 +1,5 @@
-#include "planificador.h"
+#include "main.h"
 
-// --- variables globales ---
 t_config* planificador_config = NULL;
 t_log*    planificador_logger = NULL;
 char* LOG_LEVEL = NULL;
@@ -8,8 +7,7 @@ char* ALGORITMO_PLANIFICACION = NULL;
 int socket_placa = -1;
 int socket_storage = -1;
 
-// --- prototipos internos ---
-static int   conectar_a_modulo(char* ip, char* puerto, t_id_modulo id_propio, char* nombre);
+static int   conectar_a_modulo(char* ip, char* puerto, char* nombre);
 static void* escuchar_cores(void* arg);
 static void* atender_core(void* arg);
 
@@ -22,17 +20,11 @@ int main(int argc, char* argv[]) {
     char* path_config = argv[1];
     char* path_job_inicial = argv[2];
 
-    // Config
     planificador_config = iniciar_config(path_config);
-    if (planificador_config == NULL) {
-        fprintf(stderr, "Error: no se pudo cargar el config %s\n", path_config);
-        return EXIT_FAILURE;
-    }
 
     LOG_LEVEL = config_get_string_value(planificador_config, "LOG_LEVEL");
     ALGORITMO_PLANIFICACION = config_get_string_value(planificador_config, "ALGORITMO_PLANIFICACION");
 
-    // Logger
     planificador_logger = log_create("planificador.log", "planificador", 1,
                                      log_level_from_string(LOG_LEVEL));
     if (planificador_logger == NULL) {
@@ -41,18 +33,16 @@ int main(int argc, char* argv[]) {
     }
     log_debug(planificador_logger, "Iniciando planificador... Job inicial: %s", path_job_inicial);
 
-    // Conexiones salientes (cliente) a Placa y Storage.
-    // Para el checkpoint 1 no son fatales: si el módulo aún no está levantado, se loguea y se sigue.
     socket_placa = conectar_a_modulo(config_get_string_value(planificador_config, "IP_PLACA"),
                                      config_get_string_value(planificador_config, "PUERTO_PLACA"),
-                                     ID_PLANIFICADOR, "PLACA");
+                                     "PLACA");
     socket_storage = conectar_a_modulo(config_get_string_value(planificador_config, "IP_STORAGE"),
                                        config_get_string_value(planificador_config, "PUERTO_STORAGE"),
-                                       ID_PLANIFICADOR, "STORAGE");
+                                       "STORAGE");
 
-    // Servidor para Cores (siempre escuchando), atendido en un hilo.
     char* puerto_escucha = config_get_string_value(planificador_config, "PUERTO_ESCUCHA");
-    int socket_servidor = iniciar_servidor(puerto_escucha, planificador_logger);
+    int socket_servidor = iniciar_servidor(puerto_escucha, planificador_logger,
+                                           "Servidor del planificador");
     if (socket_servidor <= 0) {
         log_error(planificador_logger, "No se pudo iniciar el servidor en el puerto %s", puerto_escucha);
         return EXIT_FAILURE;
@@ -75,31 +65,40 @@ int main(int argc, char* argv[]) {
     return 0;
 }
 
-// Se conecta a un módulo servidor y manda el handshake de identificación.
-static int conectar_a_modulo(char* ip, char* puerto, t_id_modulo id_propio, char* nombre) {
-    int socket = crear_conexion(ip, puerto);
+static int conectar_a_modulo(char* ip, char* puerto, char* nombre) {
+    int socket = crear_conexion(ip, puerto, planificador_logger);
     if (socket == -1) {
         log_warning(planificador_logger, "No se pudo conectar con %s (%s:%s). Se continúa.",
                     nombre, ip, puerto);
         return -1;
     }
-    t_paquete* paquete = crear_paquete(HANDSHAKE);
-    agregar_a_paquete(paquete, &id_propio, sizeof(t_id_modulo));
-    enviar_paquete(paquete, socket);
-    eliminar_paquete(paquete);
-
+    enviar_handshake(socket, PLANIFICADOR);
     log_info(planificador_logger, "Conectado a %s (%s:%s)", nombre, ip, puerto);
     return socket;
 }
 
-// Accept-loop permanente: por cada Core que se conecta, un hilo detached.
 static void* escuchar_cores(void* arg) {
     int socket_servidor = *((int*) arg);
     free(arg);
 
     while (1) {
-        int socket_cliente = esperar_cliente(socket_servidor);
+        int socket_cliente = esperar_cliente(socket_servidor, planificador_logger, "Nueva conexión");
         if (socket_cliente == -1) continue;
+
+        int32_t id = handshake_servidor_id(socket_cliente, 0);
+
+        char* nombre;
+        switch (id) {
+            case CORE:    nombre = "CORE";    break;
+            case PLACA:   nombre = "PLACA";   break;
+            case STORAGE: nombre = "STORAGE"; break;
+            case -1:
+                log_warning(planificador_logger, "Error en handshake, cerrando socket");
+                close(socket_cliente);
+                continue;
+            default:      nombre = "DESCONOCIDO"; break;
+        }
+        log_info(planificador_logger, "## Módulo: %s", nombre);
 
         int* p_cliente = malloc(sizeof(int));
         *p_cliente = socket_cliente;
@@ -111,36 +110,29 @@ static void* escuchar_cores(void* arg) {
     return NULL;
 }
 
-// Atiende una conexión: recibe handshake, loguea el módulo, hace eco de mensaje de prueba.
 static void* atender_core(void* arg) {
     int socket_cliente = *((int*) arg);
     free(arg);
 
     while (1) {
-        op_code cop = recibir_operacion(socket_cliente);
-        switch (cop) {
-            case HANDSHAKE: {
-                t_buffer* buffer = recibir_buffer(socket_cliente);
-                t_id_modulo id;
-                buffer_read(buffer, &id, sizeof(t_id_modulo));
-                buffer_destroy(buffer);
-                log_info(planificador_logger, "## Módulo: %s",
-                         id == ID_CORE ? "CORE" : "DESCONOCIDO");
-                break;
-            }
+        int cod_op;
+        if (recv(socket_cliente, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(planificador_logger, "Cliente desconectado.");
+            close(socket_cliente);
+            return NULL;
+        }
+
+        switch (cod_op) {
             case MENSAJE: {
-                char* texto = recibir_mensaje(socket_cliente);
-                log_info(planificador_logger, "Mensaje recibido: %s", texto);
-                free(texto);
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    log_info(planificador_logger, "Mensaje recibido: %s", (char*) buffer->stream);
+                    eliminar_buffer(buffer);
+                }
                 break;
             }
-            case ERROR:
-            case -1:
-                log_info(planificador_logger, "Cliente desconectado.");
-                close(socket_cliente);
-                return NULL;
             default:
-                log_warning(planificador_logger, "Operación desconocida: %d", cop);
+                log_warning(planificador_logger, "Operación desconocida: %d", cod_op);
                 break;
         }
     }
