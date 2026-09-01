@@ -1,6 +1,6 @@
 #include "core_utils.h"
 
-// --- Configuración y Validación ---
+// --- Validación y Logger ---
 
 bool es_numero_valido(const char* str) {
     if (str == NULL || *str == '\0') {
@@ -12,27 +12,6 @@ bool es_numero_valido(const char* str) {
         }
     }
     return true;
-}
-
-t_core_config* cargar_core_config(char* path) {
-    t_config* raw = iniciar_config(path);
-    t_core_config* cfg = malloc(sizeof(t_core_config));
-    cfg->config_raw = raw;
-    cfg->log_level = config_get_string_value(raw, "LOG_LEVEL");
-    cfg->ip_planificador = config_get_string_value(raw, "IP_PLANIFICADOR");
-    cfg->puerto_planificador = config_get_string_value(raw, "PUERTO_PLANIFICADOR");
-    cfg->ip_placa = config_get_string_value(raw, "IP_PLACA");
-    cfg->puerto_placa = config_get_string_value(raw, "PUERTO_PLACA");
-    return cfg;
-}
-
-void destruir_core_config(t_core_config* config) {
-    if (config != NULL) {
-        if (config->config_raw != NULL) {
-            config_destroy(config->config_raw);
-        }
-        free(config);
-    }
 }
 
 t_log* iniciar_core_logger(char* id_core, char* log_level) {
@@ -52,25 +31,28 @@ t_log* iniciar_core_logger(char* id_core, char* log_level) {
 
 // --- Conexiones de Red ---
 
-int conectar_a_planificador(t_core_config* config, t_log* logger) {
-    int socket_planificador = crear_conexion(config->ip_planificador, config->puerto_planificador, logger);
+int conectar_a_planificador(t_config* config, t_log* logger) {
+    char* ip = config_get_string_value(config, "IP_PLANIFICADOR");
+    char* puerto = config_get_string_value(config, "PUERTO_PLANIFICADOR");
+
+    int socket_planificador = crear_conexion(ip, puerto, logger);
     if (socket_planificador == -1) {
-        log_error(logger, "No se pudo establecer conexión con el Planificador en %s:%s",
-                  config->ip_planificador, config->puerto_planificador);
+        log_error(logger, "No se pudo establecer conexión con el Planificador en %s:%s", ip, puerto);
         return -1;
     }
 
     enviar_handshake(socket_planificador, CORE);
     log_info(logger, "## Conectado a Planificador exitosamente");
-
     return socket_planificador;
 }
 
-int conectar_a_placa(t_core_config* config, t_log* logger) {
-    int socket_placa = crear_conexion(config->ip_placa, config->puerto_placa, logger);
+int conectar_a_placa(t_config* config, t_log* logger) {
+    char* ip = config_get_string_value(config, "IP_PLACA");
+    char* puerto = config_get_string_value(config, "PUERTO_PLACA");
+
+    int socket_placa = crear_conexion(ip, puerto, logger);
     if (socket_placa == -1) {
-        log_warning(logger, "No se pudo conectar a la Placa en %s:%s (módulo no disponible actualmente).",
-                    config->ip_placa, config->puerto_placa);
+        log_warning(logger, "No se pudo conectar a la Placa en %s:%s (módulo no disponible actualmente).", ip, puerto);
         return -1;
     }
 

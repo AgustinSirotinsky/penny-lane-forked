@@ -14,8 +14,9 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }   
 
-    t_core_config* config = cargar_core_config(path_config);
-    t_log* logger = iniciar_core_logger(id_core, config->log_level);
+    t_config* config = iniciar_config(path_config);
+    char* log_level = config_get_string_value(config, "LOG_LEVEL");
+    t_log* logger = iniciar_core_logger(id_core, log_level);
 
     log_debug(logger, "Iniciando Core ID %s con archivo de configuración %s...", id_core, path_config);
 
@@ -45,7 +46,7 @@ int main(int argc, char* argv[]) {
         liberar_conexion(socket_placa);
     }
 
-    destruir_core_config(config);
+    config_destroy(config);
     log_destroy(logger);
 
     return 0;
