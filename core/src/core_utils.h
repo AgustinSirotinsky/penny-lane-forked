@@ -17,6 +17,7 @@ typedef struct {
     char* ip_placa;
     char* puerto_placa;
     t_config* config_raw;
+    t_log* logger;
 } t_core_config;
 
 // --- Configuración y Validación ---

@@ -62,6 +62,7 @@ int conectar_a_planificador(t_core_config* config, t_log* logger) {
 
     enviar_handshake(socket_planificador, CORE);
     log_info(logger, "## Conectado a Planificador exitosamente");
+
     return socket_planificador;
 }
 
@@ -80,7 +81,7 @@ int conectar_a_placa(t_core_config* config, t_log* logger) {
 
 void enviar_paquete_prueba(int socket_planificador, char* id_core, t_log* logger) {
     char mensaje[128];
-    snprintf(mensaje, sizeof(mensaje), "Saludos desde Core ID %s", id_core);
+    snprintf(mensaje, sizeof(mensaje), "hola desde Core ID %s", id_core);
 
     enviar_mensaje(mensaje, socket_planificador);
     log_debug(logger, "Paquete de prueba enviado al Planificador: '%s'", mensaje);
