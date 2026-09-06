@@ -23,7 +23,10 @@ int main(int argc, char* argv[]) {
     int socket_planificador = conectar_a_planificador(config, logger);
     int socket_placa = conectar_a_placa(config, logger);
 
-    enviar_paquete_prueba(socket_planificador, id_core, logger);
+    enviar_paquete_prueba(socket_planificador, id_core, "Planificador", logger);
+    if (socket_placa != -1) {
+        enviar_paquete_prueba(socket_placa, id_core, "Placa", logger);
+    }
     char* leido = NULL;
     while (1) {
         leido = readline("CORE> ");

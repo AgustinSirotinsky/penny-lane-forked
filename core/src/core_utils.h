@@ -17,6 +17,6 @@ t_log* iniciar_core_logger(char* id_core, char* log_level);
 // --- Conexiones de Red ---
 int conectar_a_planificador(t_config* config, t_log* logger);
 int conectar_a_placa(t_config* config, t_log* logger);
-void enviar_paquete_prueba(int socket_planificador, char* id_core, t_log* logger);
+void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger);
 
 #endif

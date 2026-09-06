@@ -61,10 +61,10 @@ int conectar_a_placa(t_config* config, t_log* logger) {
     return socket_placa;
 }
 
-void enviar_paquete_prueba(int socket_planificador, char* id_core, t_log* logger) {
+void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger) {
     char mensaje[128];
     snprintf(mensaje, sizeof(mensaje), "hola desde Core ID %s", id_core);
 
-    enviar_mensaje(mensaje, socket_planificador);
-    log_debug(logger, "Paquete de prueba enviado al Planificador: '%s'", mensaje);
+    enviar_mensaje(mensaje, socket_destino);
+    log_debug(logger, "Paquete de prueba enviado a %s: '%s'", nombre_destino, mensaje);
 }
