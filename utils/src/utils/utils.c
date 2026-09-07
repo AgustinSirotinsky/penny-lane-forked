@@ -101,10 +101,14 @@ void enviar_handshake(int socket_conexion, t_modulo tipo) {
     int32_t handshake = 1;
     int32_t id_modulo = (int32_t) tipo;
 
-    send(socket_conexion, &handshake, sizeof(int32_t), 0);
+    if (send(socket_conexion, &handshake, sizeof(int32_t), 0) <= 0) {
+        return;
+    }
 
-    int32_t respuesta;
-    recv(socket_conexion, &respuesta, sizeof(int32_t), MSG_WAITALL);
+    int32_t respuesta = -1;
+    if (recv(socket_conexion, &respuesta, sizeof(int32_t), MSG_WAITALL) <= 0) {
+        return;
+    }
 
     if (respuesta == 0) {
         send(socket_conexion, &id_modulo, sizeof(int32_t), 0);
@@ -112,17 +116,21 @@ void enviar_handshake(int socket_conexion, t_modulo tipo) {
 }
 
 int32_t handshake_servidor_id(int socket_conexion, int32_t id) {
-    int32_t handshake;
+    int32_t handshake = 0;
     int32_t resultOk = 0;
     int32_t resultError = -1;
 
-    recv(socket_conexion, &handshake, sizeof(int32_t), MSG_WAITALL);
-    if (handshake == 1) {
-        send(socket_conexion, &resultOk, sizeof(int32_t), 0);
-    } else {
+    ssize_t bytes = recv(socket_conexion, &handshake, sizeof(int32_t), MSG_WAITALL);
+    if (bytes <= 0 || handshake != 1) {
         send(socket_conexion, &resultError, sizeof(int32_t), 0);
+        return -1;
     }
-    recv(socket_conexion, &id, sizeof(int32_t), MSG_WAITALL);
+    send(socket_conexion, &resultOk, sizeof(int32_t), 0);
+
+    bytes = recv(socket_conexion, &id, sizeof(int32_t), MSG_WAITALL);
+    if (bytes <= 0) {
+        return -1;
+    }
     return id;
 }
 
