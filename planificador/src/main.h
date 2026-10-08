@@ -11,6 +11,8 @@
 #include <commons/string.h>
 #include <commons/config.h>
 #include <utils/utils.h>
+#include "colas_estados.h"
+#include "planificador_largo_plazo.h"
 
 // Config y logger globales
 extern t_config* planificador_config;
@@ -19,6 +21,8 @@ extern t_log*    planificador_logger;
 // Variables de config de uso frecuente
 extern char* LOG_LEVEL;
 extern char* ALGORITMO_PLANIFICACION;
+extern int GRADO_MULTIPROGRAMACION;
+extern double ESTIMACION_INICIAL;
 
 // Sockets a otros módulos (se usan en checkpoints siguientes)
 extern int socket_placa;

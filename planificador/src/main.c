@@ -1,17 +1,37 @@
 #include "main.h"
+#include <signal.h>
 
 t_config* planificador_config = NULL;
 t_log*    planificador_logger = NULL;
 char* LOG_LEVEL = NULL;
 char* ALGORITMO_PLANIFICACION = NULL;
+int GRADO_MULTIPROGRAMACION = 4;
+double ESTIMACION_INICIAL = 10000.0;
 int socket_placa = -1;
 int socket_storage = -1;
+
+static volatile sig_atomic_t server_activo = 1;
+static int socket_servidor_global = -1;
+static pthread_t hilo_conexiones_global;
+
+static void manejar_sigint(int sig) {
+    (void)sig;
+    server_activo = 0;
+    if (socket_servidor_global != -1) {
+        close(socket_servidor_global);
+        socket_servidor_global = -1;
+    }
+    pthread_cancel(hilo_conexiones_global);
+}
 
 static int   conectar_a_modulo(char* ip, char* puerto, char* nombre);
 static void* escuchar_cores(void* arg);
 static void* atender_core(void* arg);
 
 int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, manejar_sigint);
+
     if (argc < 3) {
         fprintf(stderr, "Uso: %s [Config] [Path Job Inicial]\n", argv[0]);
         return EXIT_FAILURE;
@@ -21,18 +41,67 @@ int main(int argc, char* argv[]) {
     char* path_job_inicial = argv[2];
 
     planificador_config = iniciar_config(path_config);
+    if (planificador_config == NULL) {
+        fprintf(stderr, "Error: no se pudo abrir la configuración %s\n", path_config);
+        return EXIT_FAILURE;
+    }
 
-    LOG_LEVEL = config_get_string_value(planificador_config, "LOG_LEVEL");
-    ALGORITMO_PLANIFICACION = config_get_string_value(planificador_config, "ALGORITMO_PLANIFICACION");
+    LOG_LEVEL = config_has_property(planificador_config, "LOG_LEVEL")
+        ? config_get_string_value(planificador_config, "LOG_LEVEL")
+        : "INFO";
+    ALGORITMO_PLANIFICACION = config_has_property(planificador_config, "ALGORITMO_PLANIFICACION")
+        ? config_get_string_value(planificador_config, "ALGORITMO_PLANIFICACION")
+        : "FIFO";
+
+    GRADO_MULTIPROGRAMACION = config_has_property(planificador_config, "GRADO_MULTIPROGRAMACION")
+        ? config_get_int_value(planificador_config, "GRADO_MULTIPROGRAMACION")
+        : 4;
+
+    ESTIMACION_INICIAL = config_has_property(planificador_config, "ESTIMACION_INICIAL")
+        ? config_get_double_value(planificador_config, "ESTIMACION_INICIAL")
+        : 10000.0;
 
     planificador_logger = log_create("planificador.log", "planificador", 1,
                                      log_level_from_string(LOG_LEVEL));
     if (planificador_logger == NULL) {
         fprintf(stderr, "Error: no se pudo crear el logger\n");
+        config_destroy(planificador_config);
         return EXIT_FAILURE;
     }
     log_debug(planificador_logger, "Iniciando planificador... Job inicial: %s", path_job_inicial);
 
+    // 1 & 2. Inicializar colas de estados y semáforos de sincronización
+    inicializar_colas_estados(GRADO_MULTIPROGRAMACION);
+
+    // 3. Crear e iniciar el hilo del Planificador de Largo Plazo
+    if (iniciar_planificador_largo_plazo(ESTIMACION_INICIAL) != 0) {
+        log_error(planificador_logger, "Error al iniciar el hilo del planificador de largo plazo");
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    // 4. Inicialización del Job 0 y encolado en cola_new
+    t_pcb* pcb_0 = pcb_create(0, path_job_inicial, ESTIMACION_INICIAL);
+    if (pcb_0 == NULL) {
+        log_error(planificador_logger, "Error al crear el PCB del Job inicial 0");
+        detener_planificador_largo_plazo();
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    pthread_mutex_lock(&mutex_cola_new);
+    queue_push(cola_new, pcb_0);
+    pthread_mutex_unlock(&mutex_cola_new);
+
+    sem_post(&sem_jobs_en_new);
+
+    log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb_0->jid);
+
+    // Conexiones salientes hacia Placa y Storage
     socket_placa = conectar_a_modulo(config_get_string_value(planificador_config, "IP_PLACA"),
                                      config_get_string_value(planificador_config, "PUERTO_PLACA"),
                                      "PLACA");
@@ -40,25 +109,68 @@ int main(int argc, char* argv[]) {
                                        config_get_string_value(planificador_config, "PUERTO_STORAGE"),
                                        "STORAGE");
 
+    // Servidor multihilo para escuchar Cores
     char* puerto_escucha = config_get_string_value(planificador_config, "PUERTO_ESCUCHA");
     int socket_servidor = iniciar_servidor(puerto_escucha, planificador_logger,
                                            "Servidor del planificador");
     if (socket_servidor <= 0) {
         log_error(planificador_logger, "No se pudo iniciar el servidor en el puerto %s", puerto_escucha);
+        detener_planificador_largo_plazo();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
         return EXIT_FAILURE;
     }
+    socket_servidor_global = socket_servidor;
     log_debug(planificador_logger, "Servidor del planificador iniciado en puerto %s", puerto_escucha);
 
     int* p_socket = malloc(sizeof(int));
-    *p_socket = socket_servidor;
-
-    pthread_t hilo_conexiones;
-    if (pthread_create(&hilo_conexiones, NULL, escuchar_cores, p_socket) != 0) {
-        perror("error al crear hilo de escucha");
-        free(p_socket);
+    if (p_socket == NULL) {
+        log_error(planificador_logger, "Error al asignar memoria para p_socket");
+        close(socket_servidor);
+        detener_planificador_largo_plazo();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
         return EXIT_FAILURE;
     }
-    pthread_join(hilo_conexiones, NULL);
+    *p_socket = socket_servidor;
+
+    if (pthread_create(&hilo_conexiones_global, NULL, escuchar_cores, p_socket) != 0) {
+        perror("error al crear hilo de escucha");
+        free(p_socket);
+        close(socket_servidor);
+        detener_planificador_largo_plazo();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    pthread_join(hilo_conexiones_global, NULL);
+
+    if (socket_servidor_global != -1) {
+        close(socket_servidor_global);
+        socket_servidor_global = -1;
+    }
+
+    detener_planificador_largo_plazo();
+    destruir_colas_estados();
+
+    if (socket_placa != -1) {
+        liberar_conexion(socket_placa);
+        socket_placa = -1;
+    }
+    if (socket_storage != -1) {
+        liberar_conexion(socket_storage);
+        socket_storage = -1;
+    }
 
     log_destroy(planificador_logger);
     config_destroy(planificador_config);
@@ -81,9 +193,14 @@ static void* escuchar_cores(void* arg) {
     int socket_servidor = *((int*) arg);
     free(arg);
 
-    while (1) {
+    while (server_activo) {
         int socket_cliente = esperar_cliente(socket_servidor, planificador_logger, "Nueva conexión");
-        if (socket_cliente == -1) continue;
+        if (socket_cliente == -1) {
+            if (!server_activo) {
+                break;
+            }
+            continue;
+        }
 
         int32_t id = handshake_servidor_id(socket_cliente, 0);
 
@@ -101,6 +218,11 @@ static void* escuchar_cores(void* arg) {
         log_info(planificador_logger, "## Módulo: %s", nombre);
 
         int* p_cliente = malloc(sizeof(int));
+        if (p_cliente == NULL) {
+            log_error(planificador_logger, "Error de memoria al aceptar cliente");
+            close(socket_cliente);
+            continue;
+        }
         *p_cliente = socket_cliente;
 
         pthread_t hilo;
