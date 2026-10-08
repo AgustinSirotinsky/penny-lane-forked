@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <readline/readline.h>
+#include "pcb.h"
 
 // Códigos de operación del protocolo. Compartido entre todos los módulos.
 // Cada integrante agrega los que necesite.
