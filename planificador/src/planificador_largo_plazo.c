@@ -132,6 +132,10 @@ uint32_t planificador_crear_job(const char* path_script) {
 
     log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb->jid);
 
+    if (socket_placa != -1) {
+        enviar_creacion_job(socket_placa, pcb->jid, pcb->path_script);
+    }
+
     return jid;
 }
 

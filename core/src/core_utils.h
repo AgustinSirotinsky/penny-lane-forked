@@ -19,4 +19,31 @@ int conectar_a_planificador(t_config* config, t_log* logger);
 int conectar_a_placa(t_config* config, t_log* logger);
 void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger);
 
+// --- Registros y Operandos ---
+bool core_leer_registro(const t_registros_core* regs, const char* nombre_reg, uint32_t* valor_out);
+bool core_escribir_registro(t_registros_core* regs, const char* nombre_reg, uint32_t valor);
+bool core_obtener_valor_operando(const t_registros_core* regs, const char* operando, uint32_t* valor_out);
+
+// --- Ejecución de Instrucciones ---
+typedef enum {
+    CORE_RESULT_CONTINUAR,
+    CORE_RESULT_EXIT,
+    CORE_RESULT_ERROR
+} t_core_resultado_instruccion;
+
+t_core_resultado_instruccion core_ejecutar_instruccion(t_contexto_ejecucion* contexto,
+                                                     const char* linea_instruccion,
+                                                     bool* pc_modificado,
+                                                     t_log* logger);
+
+// --- Interrupciones ---
+void core_set_interrupcion_pendiente(bool pendiente);
+bool core_hay_interrupcion(int socket_planificador, t_log* logger);
+
+// --- Ciclo de Instrucción Completo ---
+t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto,
+                                                int socket_planificador,
+                                                int socket_placa,
+                                                t_log* logger);
+
 #endif

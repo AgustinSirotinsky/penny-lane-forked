@@ -10,6 +10,7 @@
 #include <commons/config.h>
 #include <commons/log.h>
 #include <commons/string.h>
+#include <commons/collections/dictionary.h>
 #include <utils/utils.h>
 
 // --- Estructuras para clientes ---
@@ -26,5 +27,11 @@ t_log* iniciar_placa_logger(char* log_level);
 int   iniciar_servidor_placa(t_config* config, t_log* logger);
 void* escuchar_conexiones(void* arg);
 void* atender_cliente(void* arg);
+
+// --- Gestión de Scripts e Instrucciones ---
+void   placa_inicializar_estructuras(void);
+void   placa_destruir_estructuras(void);
+void   placa_registrar_job(uint32_t jid, const char* path_script);
+char*  placa_obtener_instruccion(uint32_t jid, uint32_t pc);
 
 #endif

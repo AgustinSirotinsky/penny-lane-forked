@@ -120,6 +120,9 @@ int main(int argc, char* argv[]) {
     socket_placa = conectar_a_modulo(config_get_string_value(planificador_config, "IP_PLACA"),
                                      config_get_string_value(planificador_config, "PUERTO_PLACA"),
                                      "PLACA");
+    if (socket_placa != -1) {
+        enviar_creacion_job(socket_placa, pcb_0->jid, pcb_0->path_script);
+    }
     socket_storage = conectar_a_modulo(config_get_string_value(planificador_config, "IP_STORAGE"),
                                        config_get_string_value(planificador_config, "PUERTO_STORAGE"),
                                        "STORAGE");

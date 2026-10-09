@@ -18,9 +18,12 @@ int main(int argc, char* argv[]) {
 
     log_debug(placa_logger, "Iniciando módulo Placa con archivo de configuración %s...", path_config);
 
+    placa_inicializar_estructuras();
+
     int socket_servidor = iniciar_servidor_placa(placa_config, placa_logger);
     if (socket_servidor <= 0) {
         log_error(placa_logger, "No se pudo levantar el servidor de Placa");
+        placa_destruir_estructuras();
         config_destroy(placa_config);
         log_destroy(placa_logger);
         return EXIT_FAILURE;
@@ -34,6 +37,7 @@ int main(int argc, char* argv[]) {
         log_error(placa_logger, "Error al crear hilo de escucha de conexiones");
         free(p_socket);
         close(socket_servidor);
+        placa_destruir_estructuras();
         config_destroy(placa_config);
         log_destroy(placa_logger);
         return EXIT_FAILURE;
@@ -43,6 +47,7 @@ int main(int argc, char* argv[]) {
 
     log_debug(placa_logger, "Finalizando módulo Placa...");
     close(socket_servidor);
+    placa_destruir_estructuras();
     config_destroy(placa_config);
     log_destroy(placa_logger);
 

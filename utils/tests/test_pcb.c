@@ -3,6 +3,7 @@
 #include <string.h>
 #include <CUnit/Basic.h>
 #include <utils/pcb.h>
+#include <utils/utils.h>
 
 static void test_creacion_pcb(void) {
     uint32_t jid_test = 42;
@@ -202,6 +203,38 @@ static void test_casos_borde_y_seguridad(void) {
     CU_ASSERT_PTR_NULL(null_ctx);
 }
 
+static void test_fetch_y_creacion_job(void) {
+    // Probar deserializar_fetch_instruccion
+    uint32_t buf_fetch[2] = { 42, 17 };
+    uint32_t jid_out = 0, pc_out = 0;
+    bool ok_fetch = deserializar_fetch_instruccion(buf_fetch, sizeof(buf_fetch), &jid_out, &pc_out);
+    CU_ASSERT_TRUE(ok_fetch);
+    CU_ASSERT_EQUAL(jid_out, 42);
+    CU_ASSERT_EQUAL(pc_out, 17);
+
+    // Casos borde fetch
+    CU_ASSERT_FALSE(deserializar_fetch_instruccion(NULL, sizeof(buf_fetch), &jid_out, &pc_out));
+    CU_ASSERT_FALSE(deserializar_fetch_instruccion(buf_fetch, sizeof(uint32_t), &jid_out, &pc_out));
+
+    // Probar deserializar_creacion_job
+    const char* script_path = "scripts/test_job.asm";
+    uint32_t path_len = strlen(script_path) + 1;
+    char buffer_creacion[128];
+    uint32_t jid_creacion = 7;
+    memcpy(buffer_creacion, &jid_creacion, sizeof(uint32_t));
+    memcpy(buffer_creacion + sizeof(uint32_t), &path_len, sizeof(uint32_t));
+    memcpy(buffer_creacion + 2 * sizeof(uint32_t), script_path, path_len);
+
+    uint32_t jid_res = 0;
+    char* path_res = NULL;
+    bool ok_creacion = deserializar_creacion_job(buffer_creacion, sizeof(uint32_t)*2 + path_len, &jid_res, &path_res);
+    CU_ASSERT_TRUE(ok_creacion);
+    CU_ASSERT_EQUAL(jid_res, 7);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path_res);
+    CU_ASSERT_STRING_EQUAL(path_res, script_path);
+    free(path_res);
+}
+
 int main(void) {
     if (CUE_SUCCESS != CU_initialize_registry()) {
         return CU_get_error();
@@ -217,7 +250,8 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_copia_y_extraccion_registros", test_copia_y_extraccion_registros)) ||
         (NULL == CU_add_test(suite, "test_serializacion_deserializacion_contexto", test_serializacion_deserializacion_contexto)) ||
         (NULL == CU_add_test(suite, "test_serializacion_desalojo", test_serializacion_desalojo)) ||
-        (NULL == CU_add_test(suite, "test_casos_borde_y_seguridad", test_casos_borde_y_seguridad))) {
+        (NULL == CU_add_test(suite, "test_casos_borde_y_seguridad", test_casos_borde_y_seguridad)) ||
+        (NULL == CU_add_test(suite, "test_fetch_y_creacion_job", test_fetch_y_creacion_job))) {
         CU_cleanup_registry();
         return CU_get_error();
     }

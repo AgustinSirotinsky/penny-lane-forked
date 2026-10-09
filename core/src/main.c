@@ -21,26 +21,61 @@ int main(int argc, char* argv[]) {
     log_debug(logger, "Iniciando Core ID %s con archivo de configuración %s...", id_core, path_config);
 
     int socket_planificador = conectar_a_planificador(config, logger);
+    if (socket_planificador == -1) {
+        log_error(logger, "No se pudo conectar al Planificador. Abortando...");
+        config_destroy(config);
+        log_destroy(logger);
+        return EXIT_FAILURE;
+    }
+
     int socket_placa = conectar_a_placa(config, logger);
 
-    enviar_paquete_prueba(socket_planificador, id_core, "Planificador", logger);
-    if (socket_placa != -1) {
-        enviar_paquete_prueba(socket_placa, id_core, "Placa", logger);
-    }
-    char* leido = NULL;
     while (1) {
-        leido = readline("CORE> ");
-        if (!leido) break;
-
-        if (strcmp(leido, "exit") == 0) {
-            free(leido);
+        int cod_op = 0;
+        if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(logger, "Planificador desconectado. Finalizando ejecución del Core ID %s...", id_core);
             break;
         }
 
-        if (strlen(leido) > 0) {
-            printf("Comando no reconocido: '%s'. Escriba 'exit' para salir.\n", leido);
+        switch (cod_op) {
+            case DESPACHO_JOB: {
+                t_buffer* buffer = recibir_buffer(socket_planificador);
+                if (buffer == NULL) {
+                    log_error(logger, "Error al recibir buffer de DESPACHO_JOB");
+                    break;
+                }
+
+                t_contexto_ejecucion* contexto = deserializar_contexto(buffer->stream);
+                eliminar_buffer(buffer);
+
+                if (contexto == NULL) {
+                    log_error(logger, "Error al deserializar contexto de ejecución");
+                    break;
+                }
+
+                log_debug(logger, "Job %u despachado a Core ID %s (PC inicial: %u)",
+                          contexto->jid, id_core, contexto->registros.pc);
+
+                t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(contexto,
+                                                                          socket_planificador,
+                                                                          socket_placa,
+                                                                          logger);
+
+                enviar_desalojo_job(socket_planificador, contexto, motivo);
+                contexto_destroy(contexto);
+                break;
+            }
+            case MENSAJE: {
+                t_buffer* buffer = recibir_buffer(socket_planificador);
+                if (buffer != NULL) {
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            default:
+                log_warning(logger, "Operación inesperada desde Planificador: %d", cod_op);
+                break;
         }
-        free(leido);
     }
 
     log_debug(logger, "Cerrando conexiones y finalizando Core ID %s...", id_core);
