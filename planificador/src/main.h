@@ -13,6 +13,7 @@
 #include <utils/utils.h>
 #include "colas_estados.h"
 #include "planificador_largo_plazo.h"
+#include "planificador_corto_plazo.h"
 
 // Config y logger globales
 extern t_config* planificador_config;

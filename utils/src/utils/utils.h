@@ -23,7 +23,9 @@
 typedef enum {
     ERROR,
     MENSAJE,
-    PAQUETE
+    PAQUETE,
+    DESPACHO_JOB,
+    DESALOJO_JOB
 } op_code;
 
 // Identificador del módulo que se conecta (se envía en el handshake).
@@ -69,5 +71,9 @@ void*      serializar_paquete(t_paquete* paquete, int bytes);
 // --- Recepción ---
 t_buffer* recibir_buffer(int socket_cliente);
 void      eliminar_buffer(t_buffer* buffer);
+
+// --- Despacho y Desalojo ---
+void enviar_despacho_job(int socket_core, const t_contexto_ejecucion* contexto);
+void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo);
 
 #endif

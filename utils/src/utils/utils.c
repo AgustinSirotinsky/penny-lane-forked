@@ -224,3 +224,31 @@ void eliminar_buffer(t_buffer* buffer) {
         free(buffer);
     }
 }
+
+void enviar_despacho_job(int socket_core, const t_contexto_ejecucion* contexto) {
+    uint32_t tam = 0;
+    void* stream = serializar_contexto(contexto, &tam);
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = DESPACHO_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tam;
+    paquete->buffer->stream = stream;
+
+    enviar_paquete(paquete, socket_core);
+    eliminar_paquete(paquete);
+}
+
+void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo) {
+    uint32_t tam = 0;
+    void* stream = serializar_desalojo(contexto, motivo, &tam);
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = DESALOJO_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tam;
+    paquete->buffer->stream = stream;
+
+    enviar_paquete(paquete, socket_planificador);
+    eliminar_paquete(paquete);
+}

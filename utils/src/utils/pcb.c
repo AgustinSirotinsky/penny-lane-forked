@@ -121,3 +121,52 @@ t_contexto_ejecucion* deserializar_contexto(const void* stream) {
 
     return contexto;
 }
+
+void* serializar_desalojo(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t* stream_size) {
+    if (contexto == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    uint32_t total_size = sizeof(t_contexto_ejecucion) + sizeof(uint32_t);
+    void* stream = malloc(total_size);
+    if (stream == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    memcpy(stream, contexto, sizeof(t_contexto_ejecucion));
+    uint32_t motivo_u32 = (uint32_t)motivo;
+    memcpy((char*)stream + sizeof(t_contexto_ejecucion), &motivo_u32, sizeof(uint32_t));
+
+    if (stream_size != NULL) {
+        *stream_size = total_size;
+    }
+
+    return stream;
+}
+
+t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desalojo* motivo) {
+    if (stream == NULL) {
+        return NULL;
+    }
+
+    t_contexto_ejecucion* contexto = malloc(sizeof(t_contexto_ejecucion));
+    if (contexto == NULL) {
+        return NULL;
+    }
+
+    memcpy(contexto, stream, sizeof(t_contexto_ejecucion));
+
+    if (motivo != NULL) {
+        uint32_t motivo_u32 = 0;
+        memcpy(&motivo_u32, (const char*)stream + sizeof(t_contexto_ejecucion), sizeof(uint32_t));
+        *motivo = (t_motivo_desalojo)motivo_u32;
+    }
+
+    return contexto;
+}

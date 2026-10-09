@@ -72,10 +72,23 @@ int main(int argc, char* argv[]) {
 
     // 1 & 2. Inicializar colas de estados y semáforos de sincronización
     inicializar_colas_estados(GRADO_MULTIPROGRAMACION);
+    inicializar_planificador_corto_plazo();
 
     // 3. Crear e iniciar el hilo del Planificador de Largo Plazo
     if (iniciar_planificador_largo_plazo(ESTIMACION_INICIAL) != 0) {
         log_error(planificador_logger, "Error al iniciar el hilo del planificador de largo plazo");
+        destruir_planificador_corto_plazo();
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    // Iniciar el hilo del Planificador de Corto Plazo (FIFO)
+    if (iniciar_hilo_planificador_corto_plazo() != 0) {
+        log_error(planificador_logger, "Error al iniciar el hilo del planificador de corto plazo");
+        detener_planificador_largo_plazo();
+        destruir_planificador_corto_plazo();
         destruir_colas_estados();
         log_destroy(planificador_logger);
         config_destroy(planificador_config);
@@ -86,7 +99,9 @@ int main(int argc, char* argv[]) {
     t_pcb* pcb_0 = pcb_create(0, path_job_inicial, ESTIMACION_INICIAL);
     if (pcb_0 == NULL) {
         log_error(planificador_logger, "Error al crear el PCB del Job inicial 0");
+        detener_planificador_corto_plazo();
         detener_planificador_largo_plazo();
+        destruir_planificador_corto_plazo();
         destruir_colas_estados();
         log_destroy(planificador_logger);
         config_destroy(planificador_config);
@@ -160,7 +175,9 @@ int main(int argc, char* argv[]) {
         socket_servidor_global = -1;
     }
 
+    detener_planificador_corto_plazo();
     detener_planificador_largo_plazo();
+    destruir_planificador_corto_plazo();
     destruir_colas_estados();
 
     if (socket_placa != -1) {
@@ -217,17 +234,21 @@ static void* escuchar_cores(void* arg) {
         }
         log_info(planificador_logger, "## Módulo: %s", nombre);
 
-        int* p_cliente = malloc(sizeof(int));
-        if (p_cliente == NULL) {
-            log_error(planificador_logger, "Error de memoria al aceptar cliente");
-            close(socket_cliente);
-            continue;
-        }
-        *p_cliente = socket_cliente;
+        if (id == CORE) {
+            planificador_registrar_core(socket_cliente);
+        } else {
+            int* p_cliente = malloc(sizeof(int));
+            if (p_cliente == NULL) {
+                log_error(planificador_logger, "Error de memoria al aceptar cliente");
+                close(socket_cliente);
+                continue;
+            }
+            *p_cliente = socket_cliente;
 
-        pthread_t hilo;
-        pthread_create(&hilo, NULL, atender_core, p_cliente);
-        pthread_detach(hilo);
+            pthread_t hilo;
+            pthread_create(&hilo, NULL, atender_core, p_cliente);
+            pthread_detach(hilo);
+        }
     }
     return NULL;
 }

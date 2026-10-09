@@ -157,6 +157,30 @@ static void test_serializacion_deserializacion_contexto(void) {
     free(stream);
 }
 
+static void test_serializacion_desalojo(void) {
+    t_contexto_ejecucion original;
+    memset(&original, 0, sizeof(t_contexto_ejecucion));
+    original.jid = 77;
+    original.registros.pc = 12;
+    original.registros.ax = 42;
+
+    uint32_t stream_size = 0;
+    void* stream = serializar_desalojo(&original, MOTIVO_EXIT, &stream_size);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(stream);
+    CU_ASSERT_EQUAL(stream_size, sizeof(t_contexto_ejecucion) + sizeof(uint32_t));
+
+    t_motivo_desalojo motivo = MOTIVO_QUANTUM;
+    t_contexto_ejecucion* deserializado = deserializar_desalojo(stream, &motivo);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(deserializado);
+    CU_ASSERT_EQUAL(motivo, MOTIVO_EXIT);
+    CU_ASSERT_EQUAL(deserializado->jid, 77);
+    CU_ASSERT_EQUAL(deserializado->registros.pc, 12);
+    CU_ASSERT_EQUAL(deserializado->registros.ax, 42);
+
+    contexto_destroy(deserializado);
+    free(stream);
+}
+
 static void test_casos_borde_y_seguridad(void) {
     // Destrucción de punteros nulos no debe provocar crash
     pcb_destroy(NULL);
@@ -192,6 +216,7 @@ int main(void) {
     if ((NULL == CU_add_test(suite, "test_creacion_pcb", test_creacion_pcb)) ||
         (NULL == CU_add_test(suite, "test_copia_y_extraccion_registros", test_copia_y_extraccion_registros)) ||
         (NULL == CU_add_test(suite, "test_serializacion_deserializacion_contexto", test_serializacion_deserializacion_contexto)) ||
+        (NULL == CU_add_test(suite, "test_serializacion_desalojo", test_serializacion_desalojo)) ||
         (NULL == CU_add_test(suite, "test_casos_borde_y_seguridad", test_casos_borde_y_seguridad))) {
         CU_cleanup_registry();
         return CU_get_error();

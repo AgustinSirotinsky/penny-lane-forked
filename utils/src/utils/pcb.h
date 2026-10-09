@@ -91,4 +91,18 @@ void                  contexto_destroy(t_contexto_ejecucion* contexto);
 void*                 serializar_contexto(const t_contexto_ejecucion* contexto, uint32_t* stream_size);
 t_contexto_ejecucion* deserializar_contexto(const void* stream);
 
+/*
+ * Motivos de Desalojo de un Job desde el Core
+ */
+typedef enum {
+    MOTIVO_EXIT,
+    MOTIVO_QUANTUM,
+    MOTIVO_PAGE_FAULT,
+    MOTIVO_SYSCALL
+} t_motivo_desalojo;
+
+// --- Serialización y Deserialización de Desalojo ---
+void*                 serializar_desalojo(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t* stream_size);
+t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desalojo* motivo);
+
 #endif /* UTILS_PCB_H_ */
