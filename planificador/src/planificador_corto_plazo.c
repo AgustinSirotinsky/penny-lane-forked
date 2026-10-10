@@ -24,6 +24,26 @@ static inline int64_t obtener_timestamp_actual_ms(void) {
     return ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
 }
 
+typedef struct {
+    int      socket_core;
+    uint32_t jid;
+    int      quantum_ms;
+} t_timer_quantum_args;
+
+static void* hilo_timer_quantum(void* arg) {
+    t_timer_quantum_args* args = (t_timer_quantum_args*) arg;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+
+    usleep((useconds_t)args->quantum_ms * 1000);
+
+    enviar_interrupcion(args->socket_core, args->jid);
+
+    free(args);
+    return NULL;
+}
+
 t_core* core_create(int id, int socket) {
     t_core* core = malloc(sizeof(t_core));
     if (core == NULL) {
@@ -238,6 +258,25 @@ void* rutina_atencion_core(void* arg) {
     enviar_despacho_job(core->socket, ctx);
     contexto_destroy(ctx);
 
+    
+    pthread_t hilo_timer;
+    bool timer_activo = false;
+    if (ALGORITMO_PLANIFICACION != NULL && strcmp(ALGORITMO_PLANIFICACION, "RR") == 0) {
+        t_timer_quantum_args* targs = malloc(sizeof(t_timer_quantum_args));
+        if (targs != NULL) {
+            targs->socket_core = core->socket;
+            targs->jid = pcb->jid;
+            targs->quantum_ms = RR_QUANTUM;
+            if (pthread_create(&hilo_timer, NULL, hilo_timer_quantum, targs) == 0) {
+                timer_activo = true;
+            } else {
+                log_error(planificador_logger, "Error al crear hilo de quantum para Job %u", pcb->jid);
+                free(targs);
+            }
+        }
+    }
+
+
     // Esperar la respuesta con DESALOJO_JOB
     while (1) {
         int cod_op;
@@ -272,12 +311,18 @@ void* rutina_atencion_core(void* arg) {
         }
 
         if (cod_op == DESALOJO_JOB) {
+            // El Job se desalojó: cancelar el timer de quantum si seguía activo
+            if (timer_activo) {
+                pthread_cancel(hilo_timer);
+                pthread_join(hilo_timer, NULL);
+                timer_activo = false;
+            }
+
             t_buffer* buffer = recibir_buffer(core->socket);
             if (buffer == NULL) {
                 log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
                 break;
             }
-
             t_motivo_desalojo motivo = MOTIVO_EXIT;
             t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
             eliminar_buffer(buffer);
@@ -327,6 +372,26 @@ void* rutina_atencion_core(void* arg) {
                          pcb->transiciones_ready_exec);
 
                 // h. Liberar el Core asignado
+                planificador_liberar_core(core);
+		            } else if (motivo == MOTIVO_QUANTUM) {
+                // Desalojo por fin de quantum (Round Robin): el Job vuelve a READY
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                log_info(planificador_logger, "## (%u) - Desalojado por fin de quantum", pcb->jid);
+
+                pcb->estado = ESTADO_READY;
+                pcb->tiempo_llegada_ready = tiempo_actual_ms;
+
+                pthread_mutex_lock(&mutex_cola_ready);
+                queue_push(cola_ready, pcb);
+                pthread_mutex_unlock(&mutex_cola_ready);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
+
+                sem_post(&sem_jobs_en_ready);
+
                 planificador_liberar_core(core);
             } else {
                 log_debug(planificador_logger, "Job %u desalojado con motivo %d", pcb->jid, motivo);

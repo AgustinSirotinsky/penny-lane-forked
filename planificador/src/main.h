@@ -29,4 +29,7 @@ extern double ESTIMACION_INICIAL;
 extern int socket_placa;
 extern int socket_storage;
 
+//Quantum (duh)
+extern int RR_QUANTUM;
+
 #endif
