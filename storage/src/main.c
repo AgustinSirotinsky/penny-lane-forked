@@ -2,6 +2,7 @@
 
 t_config* storage_config = NULL;
 t_log*    storage_logger = NULL;
+t_filesystem* storage_fs = NULL;
 
 int main(int argc, char* argv[]) {
     signal(SIGPIPE, SIG_IGN);
@@ -19,6 +20,14 @@ int main(int argc, char* argv[]) {
     storage_logger = iniciar_storage_logger(log_level);
 
     log_debug(storage_logger, "Iniciando módulo Storage con archivo de configuración %s...", path_config);
+    // Montar el filesystem: si el volumen no existe, se crea y se formatea.
+    storage_fs = fs_iniciar(storage_config, storage_logger);
+    if (storage_fs == NULL) {
+        log_error(storage_logger, "No se pudo inicializar el filesystem de Storage");
+        config_destroy(storage_config);
+        log_destroy(storage_logger);
+        return EXIT_FAILURE;
+    }
 
     int socket_servidor = iniciar_servidor_storage(storage_config, storage_logger);
     if (socket_servidor <= 0) {

@@ -14,8 +14,10 @@
 #include <commons/config.h>
 #include <utils/utils.h>
 #include "storage_utils.h"
+#include "fs.h"
 
 extern t_config* storage_config;
 extern t_log*    storage_logger;
+extern t_filesystem* storage_fs;
 
 #endif
