@@ -39,10 +39,6 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger);
 // Desmonta el filesystemy 
 void fs_destroy(t_filesystem* fs);
 
-// Formatea el volumen en fs->archivo 
-bool fs_formatear(t_filesystem* fs);
-
-
 // Lee / escribe un bloque de datos completo (tam_bloque bytes) por número de
 // bloque absoluto. 
 bool fs_leer_bloque(t_filesystem* fs, uint32_t nro_bloque, void* destino);

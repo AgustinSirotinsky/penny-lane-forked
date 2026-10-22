@@ -146,7 +146,7 @@ static bool escribir_directorio_inicial(t_filesystem* fs) {
     return ok;
 }
 
-bool fs_formatear(t_filesystem* fs) {
+static bool fs_formatear(t_filesystem* fs) {
     log_info(fs->logger, "## Formateando filesystem: %u bloques de %u bytes "
              "(FAT: %u bloques, Directorio: %u bloques, Datos: %u bloques)",
              fs->cant_bloques, fs->tam_bloque, fs->bloques_fat,
@@ -197,11 +197,18 @@ static bool cargar_parametros(t_filesystem* fs, t_config* config) {
     return true;
 }
 
+// Estado del archivo del volumen al iniciar.
+typedef enum {
+    VOLUMEN_NO_EXISTE,   // hay que crearlo y formatearlo (p.26)
+    VOLUMEN_VALIDO,      // existe y tiene la firma FAT32_TRAIN: se monta
+    VOLUMEN_INVALIDO     // existe pero no tiene firma válida: error, no se toca
+} t_estado_volumen;
+
 // Chequea si el archivo del volumen ya existe y tiene una firma válida.
-static bool volumen_existe_y_es_valido(t_filesystem* fs) {
+static t_estado_volumen estado_volumen(t_filesystem* fs) {
     FILE* f = fopen(fs->path_volumen, "rb");
     if (f == NULL) {
-        return false;  // no existe (o no se puede abrir): hay que formatear
+        return VOLUMEN_NO_EXISTE;
     }
 
     char firma[FS_MAGIC_LEN];
@@ -209,14 +216,41 @@ static bool volumen_existe_y_es_valido(t_filesystem* fs) {
     fclose(f);
 
     if (leidos != FS_MAGIC_LEN || memcmp(firma, FS_MAGIC, FS_MAGIC_LEN) != 0) {
-        log_warning(fs->logger, "fs: el archivo %s existe pero no tiene firma válida; "
-                    "se reformateará", fs->path_volumen);
-        return false;
+        return VOLUMEN_INVALIDO;
     }
-    return true;
+    return VOLUMEN_VALIDO;
 }
 
-t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
+// Compara el superbloque del volumen existente con los valores del config.
+static bool superbloque_coincide_con_config(t_filesystem* fs) {
+    t_superbloque sb;
+    if (!fs_leer_superbloque(fs, &sb)) {
+        log_error(fs->logger, "fs: no se pudo leer el superbloque de %s", fs->path_volumen);
+        return false;
+    }
+
+    if (sb.tam_bloque         == fs->tam_bloque &&
+        sb.cant_bloques       == fs->cant_bloques &&
+        sb.bloques_directorio == fs->bloques_directorio) {
+        return true;
+    }
+
+    log_error(fs->logger, "fs: el volumen %s no coincide con el archivo de configuración",
+              fs->path_volumen);
+    log_error(fs->logger, "fs:   TAM_BLOQUE         -> volumen: %u | config: %u",
+              sb.tam_bloque, fs->tam_bloque);
+    log_error(fs->logger, "fs:   CANT_BLOQUES       -> volumen: %u | config: %u",
+              sb.cant_bloques, fs->cant_bloques);
+    log_error(fs->logger, "fs:   BLOQUES_DIRECTORIO -> volumen: %u | config: %u",
+              sb.bloques_directorio, fs->bloques_directorio);
+    log_error(fs->logger, "fs: modificar el config con TAM_BLOQUE=%u, CANT_BLOQUES=%u, "
+              "BLOQUES_DIRECTORIO=%u y volver a ejecutar "
+              "(o borrar %s para formatear uno nuevo, perdiendo los checkpoints)",
+              sb.tam_bloque, sb.cant_bloques, sb.bloques_directorio, fs->path_volumen);
+    return false;
+}
+
+t_filesystem* fs_iniciar(t_config* config, t_log* logger) { 
     t_filesystem* fs = calloc(1, sizeof(t_filesystem));
     if (fs == NULL) return NULL;
     fs->logger = logger;
@@ -230,11 +264,18 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
         return NULL;
     }
 
-    bool existe = volumen_existe_y_es_valido(fs);
+    t_estado_volumen estado = estado_volumen(fs);
 
-    // Abrimos el archivo en lectura/escritura. "r+b" exige que exista; si no
-    // existe lo creamos primero con "w+b" y luego lo dejamos abierto en "r+b".
-    if (!existe) {
+    if (estado == VOLUMEN_INVALIDO) {
+        // La spec sólo pide formatear si el archivo NO existe. Si existe pero
+        // no es un FAT32_TRAIN, no lo pisamos: abortamos para no perder datos.
+        log_error(fs->logger, "fs: el archivo %s existe pero no tiene la firma %s",
+                  fs->path_volumen, FS_MAGIC);
+        fs_destroy(fs);
+        return NULL;
+    }
+
+    if (estado == VOLUMEN_NO_EXISTE) {
         FILE* crear = fopen(fs->path_volumen, "w+b");
         if (crear == NULL) {
             log_error(fs->logger, "fs: no se pudo crear el archivo del volumen %s (%s). "
@@ -266,10 +307,13 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
             fs_destroy(fs);
             return NULL;
         }
+        if (!superbloque_coincide_con_config(fs)) {   // <-- nuevo
+            fs_destroy(fs);
+            return NULL;
+        }
         log_info(fs->logger, "## Filesystem montado desde %s (%u bloques de %u bytes)",
                  fs->path_volumen, fs->cant_bloques, fs->tam_bloque);
     }
-
     return fs;
 }
 
