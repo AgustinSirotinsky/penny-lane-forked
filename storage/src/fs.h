@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <commons/config.h>
 #include <commons/log.h>
+#include <commons/collections/list.h>
 #include "fs_estructuras.h"
 
 
@@ -14,6 +15,7 @@ typedef struct {
     uint32_t tam_bloque;            // bytes por bloque
     uint32_t cant_bloques;          // cantidad total de bloques del FS
     uint32_t bloques_directorio;    // cantidad de bloques que ocupa el directorio
+    uint32_t retardo_acceso;        // RETARDO_ACCESO_BLOQUE en milisegundos
 
     // --- Layout calculado (números de bloque donde empieza cada región) ---
     uint32_t bloque_superbloque;    // siempre 0
@@ -32,27 +34,40 @@ typedef struct {
     t_log* logger;                  // logger del Storage (no se libera acá)
 } t_filesystem;
 
+// Resultado de las operaciones sobre checkpoints
+typedef enum {
+    FS_OK,
+    FS_ERROR_NO_EXISTE,
+    FS_ERROR_SIN_ESPACIO,
+    FS_ERROR_DIRECTORIO_LLENO,
+    FS_ERROR_NOMBRE_INVALIDO,
+    FS_ERROR_IO
+} t_fs_resultado;
 
-// Monta el filesystem 
+// Para fs_cargar: leer el checkpoint completo
+#define FS_CARGAR_TODO UINT32_MAX
+
+
+// Monta el filesystem
 t_filesystem* fs_iniciar(t_config* config, t_log* logger);
 
-// Desmonta el filesystemy 
+// Desmonta el filesystem
 void fs_destroy(t_filesystem* fs);
 
-// Lee / escribe un bloque de datos completo (tam_bloque bytes) por número de
-// bloque absoluto. 
-bool fs_leer_bloque(t_filesystem* fs, uint32_t nro_bloque, void* destino);
-bool fs_escribir_bloque(t_filesystem* fs, uint32_t nro_bloque, const void* origen);
+// Guarda un checkpoint: si no existe lo crea, si existe reemplaza su contenido
+t_fs_resultado fs_guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio);
 
-// Lee / escribe una entrada de la FAT (por índice = número de bloque).
-uint32_t fs_fat_leer(t_filesystem* fs, uint32_t indice);
-bool     fs_fat_escribir(t_filesystem* fs, uint32_t indice, uint32_t valor);
+// Lee hasta max_bytes del checkpoint. El contenido se devuelve con malloc
+t_fs_resultado fs_cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                         void** contenido, uint32_t* leidos, uint32_t* tamanio_total);
 
-// Lee / escribe una entrada del directorio por índice.
-bool fs_directorio_leer(t_filesystem* fs, uint32_t indice, t_entrada_directorio* destino);
-bool fs_directorio_escribir(t_filesystem* fs, uint32_t indice, const t_entrada_directorio* origen);
+// Elimina el checkpoint y libera sus bloques en la FAT
+t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre);
+
+// Lista con copias de las entradas ocupadas del directorio
+t_list* fs_listar_directorio(t_filesystem* fs);
 
 // Lee el superbloque en bloque 0.
 bool fs_leer_superbloque(t_filesystem* fs, t_superbloque* destino);
 
-#endif 
+#endif

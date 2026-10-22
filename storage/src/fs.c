@@ -3,11 +3,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
+#include <pthread.h>
 #include <commons/string.h>
+
+// Mutex único del volumen: cada operación pública lo toma completa
+static pthread_mutex_t mutex_fs = PTHREAD_MUTEX_INITIALIZER;
+
+// bloque_inicial de un checkpoint de 0 bytes (el bloque 0 es el superbloque, nunca es de datos)
+#define FS_SIN_BLOQUES 0
+
+// No hay entrada libre en el directorio
+#define SIN_ENTRADA_LIBRE UINT32_MAX
 
 // Redondeo hacia arriba de una división entera (ceil(a / b)) sin floats.
 static uint32_t div_techo(uint32_t a, uint32_t b) {
-    return (a + b - 1) / b;
+    return (uint32_t) (((uint64_t) a + b - 1) / b);
 }
 
 // Offset en bytes del inicio de un bloque dentro del archivo del volumen.
@@ -119,9 +130,9 @@ static bool escribir_fat_inicial(t_filesystem* fs) {
     // Una entrada por cada bloque del FS
     for (uint32_t i = 0; i < fs->cant_bloques; i++) {
         if (i < fs->bloque_datos) {
-            fat[i] = FS_BLOQUE_RESERVADO;  
+            fat[i] = FS_BLOQUE_RESERVADO;
         } else {
-            fat[i] = FS_BLOQUE_LIBRE;   
+            fat[i] = FS_BLOQUE_LIBRE;
         }
     }
     // Las posiciones sobrantes del último bloque de la FAT (más allá de
@@ -168,15 +179,17 @@ static bool cargar_parametros(t_filesystem* fs, t_config* config) {
     if (!config_has_property(config, "TAM_BLOQUE") ||
         !config_has_property(config, "CANT_BLOQUES") ||
         !config_has_property(config, "BLOQUES_DIRECTORIO") ||
+        !config_has_property(config, "RETARDO_ACCESO_BLOQUE") ||
         !config_has_property(config, "PATH_STORAGE")) {
-        log_error(fs->logger, "fs: faltan claves de config "
-                  "(se requieren TAM_BLOQUE, CANT_BLOQUES, BLOQUES_DIRECTORIO, PATH_STORAGE)");
+        log_error(fs->logger, "fs: faltan claves de config (se requieren TAM_BLOQUE, CANT_BLOQUES, "
+                  "BLOQUES_DIRECTORIO, RETARDO_ACCESO_BLOQUE, PATH_STORAGE)");
         return false;
     }
 
     fs->tam_bloque         = (uint32_t) config_get_int_value(config, "TAM_BLOQUE");
     fs->cant_bloques       = (uint32_t) config_get_int_value(config, "CANT_BLOQUES");
     fs->bloques_directorio = (uint32_t) config_get_int_value(config, "BLOQUES_DIRECTORIO");
+    fs->retardo_acceso     = (uint32_t) config_get_int_value(config, "RETARDO_ACCESO_BLOQUE");
 
     if (fs->tam_bloque == 0 || fs->cant_bloques == 0 || fs->bloques_directorio == 0) {
         log_error(fs->logger, "fs: TAM_BLOQUE, CANT_BLOQUES y BLOQUES_DIRECTORIO deben ser > 0");
@@ -221,7 +234,7 @@ static t_estado_volumen estado_volumen(t_filesystem* fs) {
     return VOLUMEN_VALIDO;
 }
 
-// Compara el superbloque del volumen existente con los valores del config.
+// Compara el superbloque del volumen existente con los valores del config. Si no coinciden, loguea los datos del volumen y los valores a poner en el config
 static bool superbloque_coincide_con_config(t_filesystem* fs) {
     t_superbloque sb;
     if (!fs_leer_superbloque(fs, &sb)) {
@@ -250,7 +263,7 @@ static bool superbloque_coincide_con_config(t_filesystem* fs) {
     return false;
 }
 
-t_filesystem* fs_iniciar(t_config* config, t_log* logger) { 
+t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
     t_filesystem* fs = calloc(1, sizeof(t_filesystem));
     if (fs == NULL) return NULL;
     fs->logger = logger;
@@ -307,7 +320,7 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
             fs_destroy(fs);
             return NULL;
         }
-        if (!superbloque_coincide_con_config(fs)) {   // <-- nuevo
+        if (!superbloque_coincide_con_config(fs)) {
             fs_destroy(fs);
             return NULL;
         }
@@ -327,62 +340,409 @@ void fs_destroy(t_filesystem* fs) {
     free(fs);
 }
 
-// Accesores de bajo nivel
+// Accesores de bajo nivel: cada acceso a una entrada de FAT, una entrada de directorio
+// o un bloque de datos espera RETARDO_ACCESO_BLOQUE
 
-bool fs_leer_bloque(t_filesystem* fs, uint32_t nro_bloque, void* destino) {
-    if (nro_bloque >= fs->cant_bloques) {
-        log_error(fs->logger, "fs: lectura de bloque fuera de rango (%u >= %u)",
-                  nro_bloque, fs->cant_bloques);
+static void esperar_acceso(t_filesystem* fs) {
+    usleep(fs->retardo_acceso * 1000);
+}
+
+// Lee un bloque de datos completo (log obligatorio de acceso a bloque)
+static bool bloque_leer(t_filesystem* fs, const char* nombre, uint32_t nro_bloque, void* destino) {
+    if (nro_bloque < fs->bloque_datos || nro_bloque >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: bloque %u fuera de la región de datos", nro_bloque);
         return false;
     }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso Bloque - Checkpoint: %s - Bloque: %u", nombre, nro_bloque);
     return leer_de(fs, offset_de_bloque(fs, nro_bloque), destino, fs->tam_bloque);
 }
 
-bool fs_escribir_bloque(t_filesystem* fs, uint32_t nro_bloque, const void* origen) {
-    if (nro_bloque >= fs->cant_bloques) {
-        log_error(fs->logger, "fs: escritura de bloque fuera de rango (%u >= %u)",
-                  nro_bloque, fs->cant_bloques);
+// Escribe un bloque de datos completo (log obligatorio de acceso a bloque)
+static bool bloque_escribir(t_filesystem* fs, const char* nombre, uint32_t nro_bloque, const void* origen) {
+    if (nro_bloque < fs->bloque_datos || nro_bloque >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: bloque %u fuera de la región de datos", nro_bloque);
         return false;
     }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso Bloque - Checkpoint: %s - Bloque: %u", nombre, nro_bloque);
     return escribir_en(fs, offset_de_bloque(fs, nro_bloque), origen, fs->tam_bloque);
 }
 
-uint32_t fs_fat_leer(t_filesystem* fs, uint32_t indice) {
-    if (indice >= fs->cant_bloques) {
-        log_error(fs->logger, "fs: FAT índice fuera de rango (%u >= %u)", indice, fs->cant_bloques);
-        return FS_BLOQUE_RESERVADO;  // valor seguro: nunca se considera libre
-    }
-    uint32_t valor = FS_BLOQUE_LIBRE;
-    leer_de(fs, offset_entrada_fat(fs, indice), &valor, FS_ENTRADA_FAT_SIZE);
-    return valor;
-}
-
-bool fs_fat_escribir(t_filesystem* fs, uint32_t indice, uint32_t valor) {
+// Lee una entrada de la FAT (log obligatorio de acceso a FAT)
+static bool fat_leer(t_filesystem* fs, uint32_t indice, uint32_t* valor) {
     if (indice >= fs->cant_bloques) {
         log_error(fs->logger, "fs: FAT índice fuera de rango (%u >= %u)", indice, fs->cant_bloques);
         return false;
     }
+    esperar_acceso(fs);
+    if (!leer_de(fs, offset_entrada_fat(fs, indice), valor, FS_ENTRADA_FAT_SIZE)) {
+        return false;
+    }
+    log_info(fs->logger, "## Acceso FAT - Entrada: %u - Valor: 0x%08X", indice, *valor);
+    return true;
+}
+
+// Escribe una entrada de la FAT (log obligatorio de acceso a FAT)
+static bool fat_escribir(t_filesystem* fs, uint32_t indice, uint32_t valor) {
+    if (indice >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: FAT índice fuera de rango (%u >= %u)", indice, fs->cant_bloques);
+        return false;
+    }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso FAT - Entrada: %u - Valor: 0x%08X", indice, valor);
     return escribir_en(fs, offset_entrada_fat(fs, indice), &valor, FS_ENTRADA_FAT_SIZE);
 }
 
-bool fs_directorio_leer(t_filesystem* fs, uint32_t indice, t_entrada_directorio* destino) {
+static bool directorio_leer(t_filesystem* fs, uint32_t indice, t_entrada_directorio* destino) {
     if (indice >= fs->cant_entradas_dir) {
         log_error(fs->logger, "fs: directorio índice fuera de rango (%u >= %u)",
                   indice, fs->cant_entradas_dir);
         return false;
     }
+    esperar_acceso(fs);
     return leer_de(fs, offset_entrada_dir(fs, indice), destino, FS_ENTRADA_DIR_SIZE);
 }
 
-bool fs_directorio_escribir(t_filesystem* fs, uint32_t indice, const t_entrada_directorio* origen) {
+static bool directorio_escribir(t_filesystem* fs, uint32_t indice, const t_entrada_directorio* origen) {
     if (indice >= fs->cant_entradas_dir) {
         log_error(fs->logger, "fs: directorio índice fuera de rango (%u >= %u)",
                   indice, fs->cant_entradas_dir);
         return false;
     }
+    esperar_acceso(fs);
     return escribir_en(fs, offset_entrada_dir(fs, indice), origen, FS_ENTRADA_DIR_SIZE);
 }
 
+// Helpers de las operaciones (se llaman con mutex_fs tomado)
+
+typedef enum {
+    BUSQUEDA_ENCONTRADA,
+    BUSQUEDA_NO_ENCONTRADA,
+    BUSQUEDA_ERROR
+} t_busqueda;
+
+static bool nombre_valido(const char* nombre) {
+    return nombre != NULL && nombre[0] != '\0' && strlen(nombre) < FS_NOMBRE_LEN;
+}
+
+static uint32_t bloques_necesarios(t_filesystem* fs, uint32_t tamanio) {
+    return div_techo(tamanio, fs->tam_bloque);
+}
+
+// Busca el nombre en el directorio. Si no está, deja en indice_libre la primera entrada libre
+static t_busqueda buscar_entrada(t_filesystem* fs, const char* nombre, uint32_t* indice,
+                                 t_entrada_directorio* entrada, uint32_t* indice_libre) {
+    *indice_libre = SIN_ENTRADA_LIBRE;
+    for (uint32_t i = 0; i < fs->cant_entradas_dir; i++) {
+        t_entrada_directorio actual;
+        if (!directorio_leer(fs, i, &actual)) {
+            return BUSQUEDA_ERROR;
+        }
+        if (actual.estado == FS_ENTRADA_OCUPADA) {
+            if (strncmp(actual.nombre, nombre, FS_NOMBRE_LEN) == 0) {
+                *indice  = i;
+                *entrada = actual;
+                return BUSQUEDA_ENCONTRADA;
+            }
+        } else if (*indice_libre == SIN_ENTRADA_LIBRE) {
+            *indice_libre = i;
+        }
+    }
+    return BUSQUEDA_NO_ENCONTRADA;
+}
+
+// Devuelve (con malloc) los primeros `cantidad` bloques de la cadena, o NULL si está corrupta
+static uint32_t* leer_cadena(t_filesystem* fs, uint32_t bloque_inicial, uint32_t cantidad) {
+    uint32_t* bloques = malloc(sizeof(uint32_t) * (cantidad > 0 ? cantidad : 1));
+    if (bloques == NULL || cantidad == 0) {
+        return bloques;
+    }
+
+    bloques[0] = bloque_inicial;
+    for (uint32_t i = 0; i < cantidad; i++) {
+        // Todo bloque de la cadena tiene que estar en la región de datos
+        if (bloques[i] < fs->bloque_datos || bloques[i] >= fs->cant_bloques) {
+            log_error(fs->logger, "fs: cadena corrupta, bloque %u fuera de la región de datos", bloques[i]);
+            free(bloques);
+            return NULL;
+        }
+        if (i + 1 < cantidad) {
+            uint32_t valor;
+            if (!fat_leer(fs, bloques[i], &valor)) {
+                free(bloques);
+                return NULL;
+            }
+            bloques[i + 1] = valor & FS_MASCARA_BLOQUE;
+        }
+    }
+    return bloques;
+}
+
+// Busca `cantidad` bloques libres en la región de datos. Sólo lee la FAT
+static t_fs_resultado buscar_bloques_libres(t_filesystem* fs, uint32_t cantidad, uint32_t* destino) {
+    uint32_t encontrados = 0;
+    for (uint32_t b = fs->bloque_datos; b < fs->cant_bloques && encontrados < cantidad; b++) {
+        uint32_t valor;
+        if (!fat_leer(fs, b, &valor)) {
+            return FS_ERROR_IO;
+        }
+        if (valor == FS_BLOQUE_LIBRE) {
+            destino[encontrados++] = b;
+        }
+    }
+    return encontrados == cantidad ? FS_OK : FS_ERROR_SIN_ESPACIO;
+}
+
+// Escribe el contenido en los bloques dados, rellenando con ceros el último
+static bool escribir_datos(t_filesystem* fs, const char* nombre, const void* contenido,
+                           uint32_t tamanio, uint32_t* bloques, uint32_t cantidad) {
+    uint8_t* buffer = malloc(fs->tam_bloque);
+    if (buffer == NULL) return false;
+
+    bool ok = true;
+    for (uint32_t i = 0; i < cantidad && ok; i++) {
+        size_t offset   = (size_t) i * fs->tam_bloque;
+        size_t restante = tamanio - offset;
+        size_t a_copiar = restante < fs->tam_bloque ? restante : fs->tam_bloque;
+
+        memset(buffer, 0, fs->tam_bloque);
+        memcpy(buffer, (const uint8_t*) contenido + offset, a_copiar);
+        ok = bloque_escribir(fs, nombre, bloques[i], buffer);
+    }
+    free(buffer);
+    return ok;
+}
+
+// Enlaza los bloques en la FAT en el orden dado, el último queda como fin de cadena
+static bool enlazar_cadena(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
+    for (uint32_t i = 0; i < cantidad; i++) {
+        uint32_t siguiente = (i + 1 < cantidad) ? bloques[i + 1] : FS_BLOQUE_EOF;
+        if (!fat_escribir(fs, bloques[i], siguiente)) return false;
+    }
+    return true;
+}
+
+// Marca los bloques dados como libres en la FAT
+static bool liberar_bloques(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
+    for (uint32_t i = 0; i < cantidad; i++) {
+        if (!fat_escribir(fs, bloques[i], FS_BLOQUE_LIBRE)) return false;
+    }
+    return true;
+}
+
+static t_fs_resultado guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR) return FS_ERROR_IO;
+
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) {
+        if (indice_libre == SIN_ENTRADA_LIBRE) {
+            log_error(fs->logger, "## ERROR - Directorio lleno al intentar guardar: %s", nombre);
+            return FS_ERROR_DIRECTORIO_LLENO;
+        }
+        indice = indice_libre;
+        memset(&entrada, 0, sizeof(entrada));
+    }
+
+    uint32_t n_viejo = (busqueda == BUSQUEDA_ENCONTRADA) ? bloques_necesarios(fs, entrada.tamanio) : 0;
+    uint32_t n_nuevo = bloques_necesarios(fs, tamanio);
+
+    uint32_t* viejos = leer_cadena(fs, entrada.bloque_inicial, n_viejo);
+    if (viejos == NULL) return FS_ERROR_IO;
+
+    uint32_t* nuevos = malloc(sizeof(uint32_t) * (n_nuevo > 0 ? n_nuevo : 1));
+    if (nuevos == NULL) {
+        free(viejos);
+        return FS_ERROR_IO;
+    }
+
+    // Se reutilizan los bloques que el checkpoint ya tenía
+    uint32_t reutilizados = n_viejo < n_nuevo ? n_viejo : n_nuevo;
+    memcpy(nuevos, viejos, sizeof(uint32_t) * reutilizados);
+
+    // Antes de modificar nada se buscan los bloques que faltan: si no hay espacio el volumen queda intacto
+    if (n_nuevo > reutilizados) {
+        t_fs_resultado r = buscar_bloques_libres(fs, n_nuevo - reutilizados, nuevos + reutilizados);
+        if (r != FS_OK) {
+            if (r == FS_ERROR_SIN_ESPACIO) {
+                log_error(fs->logger, "## ERROR - Falta de espacio en FAT al intentar guardar: %s", nombre);
+            }
+            free(viejos);
+            free(nuevos);
+            return r;
+        }
+    }
+
+    bool ok = escribir_datos(fs, nombre, contenido, tamanio, nuevos, n_nuevo)
+           && enlazar_cadena(fs, nuevos, n_nuevo)
+           && liberar_bloques(fs, viejos + reutilizados, n_viejo - reutilizados);
+
+    if (ok) {
+        entrada.estado = FS_ENTRADA_OCUPADA;
+        memset(entrada.nombre, 0, FS_NOMBRE_LEN);
+        memcpy(entrada.nombre, nombre, strlen(nombre));
+        entrada.tamanio        = tamanio;
+        entrada.bloque_inicial = (n_nuevo > 0) ? nuevos[0] : FS_SIN_BLOQUES;
+        ok = directorio_escribir(fs, indice, &entrada);
+    }
+
+    free(viejos);
+    free(nuevos);
+    return ok ? FS_OK : FS_ERROR_IO;
+}
+
+static t_fs_resultado cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                             void** contenido, uint32_t* leidos, uint32_t* tamanio_total) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR)         return FS_ERROR_IO;
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) return FS_ERROR_NO_EXISTE;
+
+    uint32_t a_leer = entrada.tamanio < max_bytes ? entrada.tamanio : max_bytes;
+    uint32_t n = bloques_necesarios(fs, a_leer);
+
+    uint32_t* bloques = leer_cadena(fs, entrada.bloque_inicial, n);
+    if (bloques == NULL) return FS_ERROR_IO;
+
+    uint8_t* resultado = malloc(a_leer > 0 ? a_leer : 1);
+    uint8_t* buffer    = malloc(fs->tam_bloque);
+    bool ok = (resultado != NULL && buffer != NULL);
+
+    for (uint32_t i = 0; i < n && ok; i++) {
+        ok = bloque_leer(fs, nombre, bloques[i], buffer);
+        if (ok) {
+            size_t offset   = (size_t) i * fs->tam_bloque;
+            size_t restante = a_leer - offset;
+            memcpy(resultado + offset, buffer, restante < fs->tam_bloque ? restante : fs->tam_bloque);
+        }
+    }
+
+    free(buffer);
+    free(bloques);
+    if (!ok) {
+        free(resultado);
+        return FS_ERROR_IO;
+    }
+
+    *contenido = resultado;
+    *leidos    = a_leer;
+    if (tamanio_total != NULL) *tamanio_total = entrada.tamanio;
+    return FS_OK;
+}
+
+static t_fs_resultado eliminar(t_filesystem* fs, const char* nombre, uint32_t* tamanio) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR)         return FS_ERROR_IO;
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) return FS_ERROR_NO_EXISTE;
+
+    uint32_t n = bloques_necesarios(fs, entrada.tamanio);
+    uint32_t* bloques = leer_cadena(fs, entrada.bloque_inicial, n);
+    if (bloques == NULL) return FS_ERROR_IO;
+
+    bool ok = liberar_bloques(fs, bloques, n);
+    free(bloques);
+
+    if (ok) {
+        t_entrada_directorio libre;
+        memset(&libre, 0, sizeof(libre));  // estado = FS_ENTRADA_LIBRE
+        ok = directorio_escribir(fs, indice, &libre);
+    }
+
+    *tamanio = entrada.tamanio;
+    return ok ? FS_OK : FS_ERROR_IO;
+}
+
+// Operaciones públicas
+
+t_fs_resultado fs_guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio) {
+    log_info(fs->logger, "## Solicitud Guardar Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = guardar(fs, nombre, contenido, tamanio);
+    fflush(fs->archivo);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Guardado Checkpoint: %s - Tamaño: %u completada", nombre, tamanio);
+    }
+    return resultado;
+}
+
+t_fs_resultado fs_cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                         void** contenido, uint32_t* leidos, uint32_t* tamanio_total) {
+    log_info(fs->logger, "## Solicitud Cargar Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = cargar(fs, nombre, max_bytes, contenido, leidos, tamanio_total);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Carga Checkpoint: %s - Tamaño: %u completada", nombre, *leidos);
+    } else if (resultado == FS_ERROR_NO_EXISTE) {
+        log_warning(fs->logger, "fs: el checkpoint %s no existe", nombre);
+    }
+    return resultado;
+}
+
+t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre) {
+    log_info(fs->logger, "## Solicitud Eliminacion Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    uint32_t tamanio = 0;
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = eliminar(fs, nombre, &tamanio);
+    fflush(fs->archivo);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Eliminacion Checkpoint: %s - Tamaño: %u completada", nombre, tamanio);
+    } else if (resultado == FS_ERROR_NO_EXISTE) {
+        log_warning(fs->logger, "fs: el checkpoint %s no existe", nombre);
+    }
+    return resultado;
+}
+
+t_list* fs_listar_directorio(t_filesystem* fs) {
+    t_list* entradas = list_create();
+
+    pthread_mutex_lock(&mutex_fs);
+    for (uint32_t i = 0; i < fs->cant_entradas_dir; i++) {
+        t_entrada_directorio actual;
+        if (!directorio_leer(fs, i, &actual)) break;
+        if (actual.estado == FS_ENTRADA_OCUPADA) {
+            t_entrada_directorio* copia = malloc(sizeof(t_entrada_directorio));
+            *copia = actual;
+            list_add(entradas, copia);
+        }
+    }
+    pthread_mutex_unlock(&mutex_fs);
+
+    return entradas;
+}
+
 bool fs_leer_superbloque(t_filesystem* fs, t_superbloque* destino) {
-    return leer_de(fs, offset_de_bloque(fs, fs->bloque_superbloque), destino, sizeof(t_superbloque));
+    pthread_mutex_lock(&mutex_fs);
+    esperar_acceso(fs);
+    bool ok = leer_de(fs, offset_de_bloque(fs, fs->bloque_superbloque), destino, sizeof(t_superbloque));
+    pthread_mutex_unlock(&mutex_fs);
+    return ok;
 }
