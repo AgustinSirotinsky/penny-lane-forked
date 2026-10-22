@@ -32,6 +32,7 @@ int main(int argc, char* argv[]) {
     int socket_servidor = iniciar_servidor_storage(storage_config, storage_logger);
     if (socket_servidor <= 0) {
         log_error(storage_logger, "No se pudo levantar el servidor de Storage");
+        fs_destroy(storage_fs);
         config_destroy(storage_config);
         log_destroy(storage_logger);
         return EXIT_FAILURE;
@@ -45,15 +46,25 @@ int main(int argc, char* argv[]) {
         log_error(storage_logger, "Error al crear hilo de escucha de conexiones");
         free(p_socket);
         close(socket_servidor);
+        fs_destroy(storage_fs);
         config_destroy(storage_config);
         log_destroy(storage_logger);
         return EXIT_FAILURE;
+    }
+
+    // Consola por stdin
+    pthread_t hilo_consola;
+    if (pthread_create(&hilo_consola, NULL, atender_consola, NULL) != 0) {
+        log_error(storage_logger, "Error al crear hilo de la consola");
+    } else {
+        pthread_detach(hilo_consola);
     }
 
     pthread_join(hilo_conexiones, NULL);
 
     log_debug(storage_logger, "Finalizando módulo Storage...");
     close(socket_servidor);
+    fs_destroy(storage_fs);
     config_destroy(storage_config);
     log_destroy(storage_logger);
 

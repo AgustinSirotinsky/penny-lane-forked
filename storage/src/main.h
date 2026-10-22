@@ -15,6 +15,7 @@
 #include <utils/utils.h>
 #include "storage_utils.h"
 #include "fs.h"
+#include "consola.h"
 
 extern t_config* storage_config;
 extern t_log*    storage_logger;
