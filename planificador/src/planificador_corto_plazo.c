@@ -24,6 +24,19 @@ static inline int64_t obtener_timestamp_actual_ms(void) {
     return ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
 }
 
+void actualizar_estimacion_hrrn(t_pcb* pcb, double rafaga_real) {
+    if (pcb == NULL) return;
+    double alfa = HRRN_ALFA;
+    pcb->estimacion_rafaga = (alfa * rafaga_real) + ((1.0 - alfa) * pcb->estimacion_rafaga);
+}
+
+static double calcular_ratio_hrrn(t_pcb* pcb, int64_t tiempo_actual) {
+    int64_t w = tiempo_actual - pcb->tiempo_llegada_ready;
+    double s = pcb->estimacion_rafaga;
+    if (s <= 0.0) s = 1.0;
+    return 1.0 + ((double)w / s);
+}
+
 typedef struct {
     int      socket_core;
     uint32_t jid;
@@ -42,6 +55,57 @@ static void* hilo_timer_quantum(void* arg) {
 
     free(args);
     return NULL;
+}
+//  Selecciona el próximo PCB de cola_ready segun el alogritmo
+t_pcb* seleccionar_siguiente_job_ready(void) {
+    pthread_mutex_lock(&mutex_cola_ready);
+
+    if (queue_is_empty(cola_ready)) {
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return NULL;
+    }
+
+    // Si usa FIFO o RR,  se remueve el primero
+    if (ALGORITMO_PLANIFICACION == NULL || 
+        strcmp(ALGORITMO_PLANIFICACION, "FIFO") == 0 || 
+        strcmp(ALGORITMO_PLANIFICACION, "RR") == 0) {
+        
+        t_pcb* pcb = (t_pcb*) queue_pop(cola_ready);
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return pcb;
+    }
+
+    // Algoritmo HRRN: recorre la cola para encontrar el mayor Response Ratio
+    t_pcb* elegido = (t_pcb*) list_get_maximum(cola_ready->elements, mayor_response_ratio);
+    
+    if (elegido != NULL) {
+        list_remove_element(cola_ready->elements, elegido);
+
+        int64_t tiempo_actual = obtener_timestamp_actual_ms();
+        double ratio = calcular_ratio_hrrn(elegido, tiempo_actual);
+
+        log_info(planificador_logger, 
+                 "## (%u) Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
+                 elegido->jid, ratio, elegido->estimacion_rafaga);
+
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return elegido;
+    }
+
+    pthread_mutex_unlock(&mutex_cola_ready);
+    return NULL;
+}
+
+static void* mayor_response_ratio(void* a, void* b) {
+    t_pcb* pcb_a = (t_pcb*) a;
+    t_pcb* pcb_b = (t_pcb*) b;
+
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+    
+    double ratio_a = calcular_ratio_hrrn(pcb_a, tiempo_actual);
+    double ratio_b = calcular_ratio_hrrn(pcb_b, tiempo_actual);
+
+    return (ratio_a >= ratio_b) ? pcb_a : pcb_b;
 }
 
 t_core* core_create(int id, int socket) {
