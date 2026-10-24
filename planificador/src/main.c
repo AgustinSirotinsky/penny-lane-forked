@@ -1,5 +1,6 @@
 #include "main.h"
 #include <signal.h>
+#include "servicios.h"
 
 t_config* planificador_config = NULL;
 t_log*    planificador_logger = NULL;
@@ -62,7 +63,7 @@ int main(int argc, char* argv[]) {
         ? config_get_double_value(planificador_config, "ESTIMACION_INICIAL")
         : 10000.0;
 
-        RR_QUANTUM = config_has_property(planificador_config, "RR_QUANTUM")
+    RR_QUANTUM = config_has_property(planificador_config, "RR_QUANTUM")
         ? config_get_int_value(planificador_config, "RR_QUANTUM")
         : 1500;
 
@@ -78,10 +79,13 @@ int main(int argc, char* argv[]) {
     // 1 & 2. Inicializar colas de estados y semáforos de sincronización
     inicializar_colas_estados(GRADO_MULTIPROGRAMACION);
     inicializar_planificador_corto_plazo();
+    //Inicializar las colas y hilos de Servicios Propios (Loader, Labeler y Logger)
+    inicializar_servicios();
 
     // 3. Crear e iniciar el hilo del Planificador de Largo Plazo
     if (iniciar_planificador_largo_plazo(ESTIMACION_INICIAL) != 0) {
         log_error(planificador_logger, "Error al iniciar el hilo del planificador de largo plazo");
+        destruir_servicios();
         destruir_planificador_corto_plazo();
         destruir_colas_estados();
         log_destroy(planificador_logger);
@@ -93,6 +97,7 @@ int main(int argc, char* argv[]) {
     if (iniciar_hilo_planificador_corto_plazo() != 0) {
         log_error(planificador_logger, "Error al iniciar el hilo del planificador de corto plazo");
         detener_planificador_largo_plazo();
+        destruir_servicios();
         destruir_planificador_corto_plazo();
         destruir_colas_estados();
         log_destroy(planificador_logger);
@@ -106,6 +111,7 @@ int main(int argc, char* argv[]) {
         log_error(planificador_logger, "Error al crear el PCB del Job inicial 0");
         detener_planificador_corto_plazo();
         detener_planificador_largo_plazo();
+        destruir_servicios();
         destruir_planificador_corto_plazo();
         destruir_colas_estados();
         log_destroy(planificador_logger);
@@ -139,6 +145,7 @@ int main(int argc, char* argv[]) {
     if (socket_servidor <= 0) {
         log_error(planificador_logger, "No se pudo iniciar el servidor en el puerto %s", puerto_escucha);
         detener_planificador_largo_plazo();
+        destruir_servicios();
         destruir_colas_estados();
         if (socket_placa != -1) liberar_conexion(socket_placa);
         if (socket_storage != -1) liberar_conexion(socket_storage);
@@ -154,6 +161,7 @@ int main(int argc, char* argv[]) {
         log_error(planificador_logger, "Error al asignar memoria para p_socket");
         close(socket_servidor);
         detener_planificador_largo_plazo();
+        destruir_servicios();
         destruir_colas_estados();
         if (socket_placa != -1) liberar_conexion(socket_placa);
         if (socket_storage != -1) liberar_conexion(socket_storage);
@@ -168,6 +176,7 @@ int main(int argc, char* argv[]) {
         free(p_socket);
         close(socket_servidor);
         detener_planificador_largo_plazo();
+        destruir_servicios();
         destruir_colas_estados();
         if (socket_placa != -1) liberar_conexion(socket_placa);
         if (socket_storage != -1) liberar_conexion(socket_storage);
@@ -185,6 +194,7 @@ int main(int argc, char* argv[]) {
 
     detener_planificador_corto_plazo();
     detener_planificador_largo_plazo();
+    destruir_servicios();
     destruir_planificador_corto_plazo();
     destruir_colas_estados();
 
