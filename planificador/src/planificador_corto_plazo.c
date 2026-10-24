@@ -37,6 +37,19 @@ static double calcular_ratio_hrrn(t_pcb* pcb, int64_t tiempo_actual) {
     return 1.0 + ((double)w / s);
 }
 
+
+static void* mayor_response_ratio(void* a, void* b) {
+    t_pcb* pcb_a = (t_pcb*) a;
+    t_pcb* pcb_b = (t_pcb*) b;
+
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+    
+    double ratio_a = calcular_ratio_hrrn(pcb_a, tiempo_actual);
+    double ratio_b = calcular_ratio_hrrn(pcb_b, tiempo_actual);
+
+    return (ratio_a >= ratio_b) ? pcb_a : pcb_b;
+}
+
 typedef struct {
     int      socket_core;
     uint32_t jid;
@@ -56,7 +69,175 @@ static void* hilo_timer_quantum(void* arg) {
     free(args);
     return NULL;
 }
-//  Selecciona el próximo PCB de cola_ready segun el alogritmo
+
+static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint32_t tamanio, void** buffer_datos) {
+    if (socket_storage <= 0) return false;
+
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = op;
+    uint32_t len_nombre = strlen(nombre_chk) + 1;
+    
+    agregar_a_paquete(paquete, &len_nombre, sizeof(uint32_t));
+    agregar_a_paquete(paquete, (void*)nombre_chk, len_nombre);
+    agregar_a_paquete(paquete, &tamanio, sizeof(uint32_t));
+
+    if (op == STORAGE_GUARDAR_CHECKPOINT && buffer_datos != NULL && *buffer_datos != NULL) {
+        agregar_a_paquete(paquete, *buffer_datos, tamanio);
+    }
+
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    int cod_res = 0;
+    if (recv(socket_storage, &cod_res, sizeof(int), MSG_WAITALL) <= 0) {
+        return false;
+    }
+
+    if (cod_res == ERROR) return false;
+
+    if (op == STORAGE_CARGAR_CHECKPOINT && buffer_datos != NULL) {
+        t_buffer* buf = recibir_buffer(socket_storage);
+        if (buf != NULL && buf->stream != NULL) {
+            *buffer_datos = malloc(buf->size);
+            memcpy(*buffer_datos, buf->stream, buf->size);
+            eliminar_buffer(buf);
+        }
+    }
+
+    return true;
+}
+
+
+void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, void* buffer_stream) {
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+
+    if (motivo == MOTIVO_SYSCALL) {
+        pcb->cant_syscalls++;
+    }
+
+    switch (motivo) {
+        case MOTIVO_EXIT: {
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            pcb->estado = ESTADO_EXIT;
+            pcb->tiempo_fin = tiempo_actual;
+
+            pthread_mutex_lock(&mutex_cola_exit);
+            queue_push(cola_exit, pcb);
+            pthread_mutex_unlock(&mutex_cola_exit);
+
+            if (socket_placa > 0) {
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
+                agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+            }
+
+            sem_post(&sem_multiprogramacion);
+
+            int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
+
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
+            log_info(planificador_logger, 
+                     "## (%u) finalizó su ejecución con motivo de SUCCESS. Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Memoria Max: %u bytes, Syscalls: %u, Page Faults: %u, Transiciones EXEC: %u",
+                     pcb->jid,
+                     (long)tiempo_total,
+                     (long)pcb->tiempo_espera_ready_total,
+                     (long)pcb->tiempo_espera_new_total,
+                     pcb->max_memoria_dinamica,
+                     pcb->cant_syscalls,
+                     pcb->cant_page_faults,
+                     pcb->transiciones_ready_exec);
+
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_QUANTUM: {
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            log_info(planificador_logger, "## (%u) - Desalojado por fin de quantum", pcb->jid);
+
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = tiempo_actual;
+
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
+
+            sem_post(&sem_jobs_en_ready);
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_PAGE_FAULT: {
+
+            pcb->cant_page_faults++;
+
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            pcb->estado = ESTADO_BLOCKED;
+
+            pthread_mutex_lock(&mutex_cola_blocked);
+            queue_push(cola_blocked, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+
+            uint32_t nro_pagina = 0;
+            if (buffer_stream != NULL) {
+                memcpy(&nro_pagina, buffer_stream, sizeof(uint32_t));
+            }
+
+
+            if (socket_placa > 0) {
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_CARGA_PAGINA;
+                agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+
+                int respuesta_placa = 0;
+                recv(socket_placa, &respuesta_placa, sizeof(int), MSG_WAITALL);
+            }
+
+            pthread_mutex_lock(&mutex_cola_blocked);
+            list_remove_element(cola_blocked->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+
+            sem_post(&sem_jobs_en_ready);
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_SYSCALL: {
+            planificador_liberar_core(core);
+            break;
+        }
+    }
+}
+
+
 t_pcb* seleccionar_siguiente_job_ready(void) {
     pthread_mutex_lock(&mutex_cola_ready);
 
@@ -84,8 +265,8 @@ t_pcb* seleccionar_siguiente_job_ready(void) {
         int64_t tiempo_actual = obtener_timestamp_actual_ms();
         double ratio = calcular_ratio_hrrn(elegido, tiempo_actual);
 
-        log_info(planificador_logger, 
-                 "## (%u) Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
+        log_info(planificador_logger,
+                "## (%u) Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
                  elegido->jid, ratio, elegido->estimacion_rafaga);
 
         pthread_mutex_unlock(&mutex_cola_ready);
@@ -96,17 +277,6 @@ t_pcb* seleccionar_siguiente_job_ready(void) {
     return NULL;
 }
 
-static void* mayor_response_ratio(void* a, void* b) {
-    t_pcb* pcb_a = (t_pcb*) a;
-    t_pcb* pcb_b = (t_pcb*) b;
-
-    int64_t tiempo_actual = obtener_timestamp_actual_ms();
-    
-    double ratio_a = calcular_ratio_hrrn(pcb_a, tiempo_actual);
-    double ratio_b = calcular_ratio_hrrn(pcb_b, tiempo_actual);
-
-    return (ratio_a >= ratio_b) ? pcb_a : pcb_b;
-}
 
 t_core* core_create(int id, int socket) {
     t_core* core = malloc(sizeof(t_core));
