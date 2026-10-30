@@ -114,6 +114,7 @@ void      eliminar_buffer(t_buffer* buffer);
 // --- Despacho y Desalojo ---
 void enviar_despacho_job(int socket_core, const t_contexto_ejecucion* contexto);
 void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo);
+void enviar_desalojo_job_con_parametro(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t parametro);
 
 // --- Fetch e Instrucciones ---
 void    enviar_fetch_instruccion(int socket_placa, uint32_t jid, uint32_t pc);

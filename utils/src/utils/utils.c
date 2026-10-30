@@ -253,6 +253,20 @@ void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* co
     eliminar_paquete(paquete);
 }
 
+void enviar_desalojo_job_con_parametro(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t parametro) {
+    uint32_t tam = 0;
+    void* stream = serializar_desalojo_con_parametro(contexto, motivo, parametro, &tam);
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = DESALOJO_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tam;
+    paquete->buffer->stream = stream;
+
+    enviar_paquete(paquete, socket_planificador);
+    eliminar_paquete(paquete);
+}
+
 void enviar_fetch_instruccion(int socket_placa, uint32_t jid, uint32_t pc) {
     t_paquete* paquete = malloc(sizeof(t_paquete));
     paquete->codigo_operacion = FETCH_INSTRUCCION;
@@ -659,6 +673,15 @@ void enviar_placa_leer_memoria(int socket, uint32_t jid, uint32_t dir_fisica, ui
 }
 
 bool deserializar_placa_leer_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio) {
+    if (jid == NULL || dir_fisica == NULL || tamanio == NULL || stream == NULL) return false;
+
+    if (size == 3 * sizeof(uint32_t)) {
+        memcpy(jid, stream, sizeof(uint32_t));
+        memcpy(dir_fisica, (const char*)stream + sizeof(uint32_t), sizeof(uint32_t));
+        memcpy(tamanio, (const char*)stream + 2 * sizeof(uint32_t), sizeof(uint32_t));
+        return true;
+    }
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, dir_fisica)) return false;
@@ -713,7 +736,25 @@ void enviar_placa_escribir_memoria(int socket, uint32_t jid, uint32_t dir_fisica
 }
 
 bool deserializar_placa_escribir_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio, void** datos) {
-    if (datos == NULL || jid == NULL || dir_fisica == NULL || tamanio == NULL) return false;
+    if (datos == NULL || jid == NULL || dir_fisica == NULL || tamanio == NULL || stream == NULL) return false;
+
+    // 1. Detección de formato plano enviado por enviar_placa_escribir_memoria
+    if (size >= 3 * sizeof(uint32_t)) {
+        uint32_t cand_tam = 0;
+        memcpy(&cand_tam, (const char*)stream + 2 * sizeof(uint32_t), sizeof(uint32_t));
+        if (size == 3 * sizeof(uint32_t) + cand_tam) {
+            memcpy(jid, stream, sizeof(uint32_t));
+            memcpy(dir_fisica, (const char*)stream + sizeof(uint32_t), sizeof(uint32_t));
+            *tamanio = cand_tam;
+            *datos = malloc(cand_tam > 0 ? cand_tam : 1);
+            if (*datos == NULL) return false;
+            if (cand_tam > 0) {
+                memcpy(*datos, (const char*)stream + 3 * sizeof(uint32_t), cand_tam);
+            }
+            return true;
+        }
+    }
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, dir_fisica)) return false;

@@ -9,6 +9,13 @@
 #include <commons/config.h>
 #include <commons/log.h>
 #include <utils/utils.h>
+#include "mmu.h"
+
+// --- Configuración MMU y Estado Global ---
+void     core_set_tam_pagina(uint32_t tam);
+uint32_t core_get_tam_pagina(void);
+void     core_set_ultima_pagina_fallida(uint32_t pag);
+uint32_t core_get_ultima_pagina_fallida(void);
 
 // --- Validación y Logger ---
 bool es_numero_valido(const char* str);
@@ -28,6 +35,7 @@ bool core_obtener_valor_operando(const t_registros_core* regs, const char* opera
 typedef enum {
     CORE_RESULT_CONTINUAR,
     CORE_RESULT_EXIT,
+    CORE_RESULT_PAGE_FAULT,
     CORE_RESULT_ERROR
 } t_core_resultado_instruccion;
 
@@ -35,6 +43,14 @@ t_core_resultado_instruccion core_ejecutar_instruccion(t_contexto_ejecucion* con
                                                      const char* linea_instruccion,
                                                      bool* pc_modificado,
                                                      t_log* logger);
+
+t_core_resultado_instruccion core_ejecutar_instruccion_mmu(t_contexto_ejecucion* contexto,
+                                                         const char* linea_instruccion,
+                                                         bool* pc_modificado,
+                                                         int socket_placa,
+                                                         uint32_t tam_pagina,
+                                                         uint32_t* pagina_fallida_out,
+                                                         t_log* logger);
 
 // --- Interrupciones ---
 void core_set_interrupcion_pendiente(bool pendiente);
