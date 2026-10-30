@@ -12,6 +12,7 @@ static t_memoria_usuario memoria_usuario = {
     .asignaciones_por_jid = NULL,
     .algoritmo_reemplazo = NULL,
     .puntero_clock = 0,
+    .retardo_memoria = 0,
     .inicializada = false
 };
 
@@ -248,6 +249,19 @@ void memoria_set_puntero_clock(uint32_t puntero) {
     pthread_mutex_lock(&memoria_usuario.mutex_memoria);
     memoria_usuario.puntero_clock = puntero % (memoria_usuario.cant_marcos > 0 ? memoria_usuario.cant_marcos : 1);
     pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+}
+
+void memoria_usuario_set_retardo_memoria(uint32_t retardo_ms) {
+    pthread_mutex_lock(&memoria_usuario.mutex_memoria);
+    memoria_usuario.retardo_memoria = retardo_ms;
+    pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+}
+
+uint32_t memoria_usuario_get_retardo_memoria(void) {
+    pthread_mutex_lock(&memoria_usuario.mutex_memoria);
+    uint32_t r = memoria_usuario.retardo_memoria;
+    pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+    return r;
 }
 
 bool memoria_registrar_job(uint32_t jid) {
@@ -585,8 +599,113 @@ t_list* memoria_obtener_asignaciones(uint32_t jid) {
     return lista;
 }
 
-void memoria_deslockear_paginas_job(uint32_t jid) {
-    if (!memoria_usuario.inicializada) return;
+bool memoria_leer_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, void* buffer_destino) {
+    if (!memoria_usuario.inicializada) return false;
+    if (tamanio > 0 && buffer_destino == NULL) return false;
+
+    // Validación de límites: dir_fisica + tamanio <= TAM_MEMORIA y dir_fisica < TAM_MEMORIA
+    if (dir_fisica >= memoria_usuario.tam_memoria ||
+        dir_fisica + tamanio > memoria_usuario.tam_memoria ||
+        dir_fisica + tamanio < dir_fisica) {
+        return false;
+    }
+
+    pthread_mutex_lock(&memoria_usuario.mutex_tablas);
+    pthread_mutex_lock(&memoria_usuario.mutex_memoria);
+
+    if (memoria_usuario.retardo_memoria > 0) {
+        usleep(memoria_usuario.retardo_memoria * 1000);
+    }
+
+    if (tamanio > 0) {
+        memcpy(buffer_destino, (char*)memoria_usuario.espacio_usuario + dir_fisica, tamanio);
+
+        uint32_t marco_inicio = dir_fisica / memoria_usuario.tam_pagina;
+        uint32_t marco_fin = (dir_fisica + tamanio - 1) / memoria_usuario.tam_pagina;
+        int64_t ts_actual = obtener_timestamp_actual_ms();
+
+        for (uint32_t m = marco_inicio; m <= marco_fin && m < memoria_usuario.cant_marcos; m++) {
+            memoria_usuario.marcos[m].timestamp_ultimo_acceso = ts_actual;
+            t_entrada_pagina* entrada = NULL;
+            if (!memoria_usuario.marcos[m].libre) {
+                entrada = obtener_entrada_pagina_interna(memoria_usuario.marcos[m].jid_duenio,
+                                                        memoria_usuario.marcos[m].nro_pagina);
+            }
+            if (entrada == NULL) {
+                entrada = obtener_entrada_pagina_interna(jid, m);
+            }
+            if (entrada != NULL) {
+                entrada->uso = true;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+    pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
+
+    if (placa_logger != NULL) {
+        log_info(placa_logger, "## JID: %u - Lectura - Dirección Física: %u - Tamaño: %u",
+                 jid, dir_fisica, tamanio);
+    }
+
+    return true;
+}
+
+bool memoria_escribir_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, const void* buffer_origen) {
+    if (!memoria_usuario.inicializada) return false;
+    if (tamanio > 0 && buffer_origen == NULL) return false;
+
+    // Validación de límites: dir_fisica + tamanio <= TAM_MEMORIA
+    if (dir_fisica >= memoria_usuario.tam_memoria ||
+        dir_fisica + tamanio > memoria_usuario.tam_memoria ||
+        dir_fisica + tamanio < dir_fisica) {
+        return false;
+    }
+
+    pthread_mutex_lock(&memoria_usuario.mutex_tablas);
+    pthread_mutex_lock(&memoria_usuario.mutex_memoria);
+
+    if (memoria_usuario.retardo_memoria > 0) {
+        usleep(memoria_usuario.retardo_memoria * 1000);
+    }
+
+    if (tamanio > 0) {
+        memcpy((char*)memoria_usuario.espacio_usuario + dir_fisica, buffer_origen, tamanio);
+
+        uint32_t marco_inicio = dir_fisica / memoria_usuario.tam_pagina;
+        uint32_t marco_fin = (dir_fisica + tamanio - 1) / memoria_usuario.tam_pagina;
+        int64_t ts_actual = obtener_timestamp_actual_ms();
+
+        for (uint32_t m = marco_inicio; m <= marco_fin && m < memoria_usuario.cant_marcos; m++) {
+            memoria_usuario.marcos[m].timestamp_ultimo_acceso = ts_actual;
+            t_entrada_pagina* entrada = NULL;
+            if (!memoria_usuario.marcos[m].libre) {
+                entrada = obtener_entrada_pagina_interna(memoria_usuario.marcos[m].jid_duenio,
+                                                        memoria_usuario.marcos[m].nro_pagina);
+            }
+            if (entrada == NULL) {
+                entrada = obtener_entrada_pagina_interna(jid, m);
+            }
+            if (entrada != NULL) {
+                entrada->modificado = true;
+                entrada->uso = true;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+    pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
+
+    if (placa_logger != NULL) {
+        log_info(placa_logger, "## JID: %u - Escritura - Dirección Física: %u - Tamaño: %u",
+                 jid, dir_fisica, tamanio);
+    }
+
+    return true;
+}
+
+bool memoria_deslockear_paginas_job(uint32_t jid) {
+    if (!memoria_usuario.inicializada) return false;
 
     char key[32];
     snprintf(key, sizeof(key), "%u", jid);
@@ -595,22 +714,28 @@ void memoria_deslockear_paginas_job(uint32_t jid) {
     pthread_mutex_lock(&memoria_usuario.mutex_memoria);
 
     t_list* lista_paginas = dictionary_get(memoria_usuario.tablas_paginas_por_jid, key);
-    if (lista_paginas != NULL) {
-        int cant = list_size(lista_paginas);
-        for (int i = 0; i < cant; i++) {
-            t_entrada_pagina* entrada = list_get(lista_paginas, i);
-            if (entrada != NULL) {
-                entrada->locked = false;
-                if (entrada->presente && entrada->nro_marco >= 0 &&
-                    (uint32_t)entrada->nro_marco < memoria_usuario.cant_marcos) {
-                    memoria_usuario.marcos[entrada->nro_marco].locked = false;
-                }
+    if (lista_paginas == NULL) {
+        pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
+        pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
+        return false;
+    }
+
+    int cant = list_size(lista_paginas);
+    for (int i = 0; i < cant; i++) {
+        t_entrada_pagina* entrada = list_get(lista_paginas, i);
+        if (entrada != NULL) {
+            entrada->locked = false;
+            if (entrada->presente && entrada->nro_marco >= 0 &&
+                (uint32_t)entrada->nro_marco < memoria_usuario.cant_marcos) {
+                memoria_usuario.marcos[entrada->nro_marco].locked = false;
             }
         }
     }
 
     pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
     pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
+
+    return true;
 }
 
 void memoria_finalizar_job(uint32_t jid) {

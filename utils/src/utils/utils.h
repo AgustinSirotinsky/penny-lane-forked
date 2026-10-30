@@ -47,6 +47,7 @@ typedef enum {
     PLACA_ESCRIBIR_MEMORIA,
     PLACA_RESPUESTA_ESCRIBIR,
     PLACA_DESLOCKEO_PAGINAS,
+    PLACA_RESPUESTA_DESLOCKEO,
     PLACA_FINALIZAR_JOB,
 
     // Códigos de estado / control
@@ -174,6 +175,8 @@ bool    deserializar_placa_respuesta_escribir(const void* stream, uint32_t size,
 
 void    enviar_placa_deslockeo_paginas(int socket, uint32_t jid);
 bool    deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uint32_t* jid);
+void    enviar_placa_respuesta_deslockeo(int socket, int32_t status);
+bool    deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status);
 
 void    enviar_placa_finalizar_job(int socket, uint32_t jid);
 bool    deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid);

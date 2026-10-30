@@ -56,6 +56,7 @@ typedef struct {
     pthread_mutex_t  mutex_tablas;            // Exclusión mutua para tablas de páginas y asignaciones
     char*            algoritmo_reemplazo;     // "LRU" o "CLOCK-M"
     uint32_t         puntero_clock;           // Puntero circular para CLOCK-M
+    uint32_t         retardo_memoria;         // Retardo en milisegundos para lecturas/escrituras físicas
     bool             inicializada;
 } t_memoria_usuario;
 
@@ -64,11 +65,13 @@ bool memoria_usuario_inicializar(uint32_t tam_memoria, uint32_t tam_pagina);
 void memoria_usuario_destruir(void);
 bool memoria_usuario_esta_inicializada(void);
 
-// --- Configuración y Control de Algoritmos de Reemplazo ---
+// --- Configuración y Control de Memoria y Algoritmos ---
 void        memoria_usuario_set_algoritmo_reemplazo(const char* algo);
 const char* memoria_usuario_get_algoritmo_reemplazo(void);
 uint32_t    memoria_obtener_puntero_clock(void);
 void        memoria_set_puntero_clock(uint32_t puntero);
+void        memoria_usuario_set_retardo_memoria(uint32_t retardo_ms);
+uint32_t    memoria_usuario_get_retardo_memoria(void);
 
 // --- Asignación y Liberación Dinámica de Memoria (ALLOC / FREE) ---
 uint32_t memoria_asignar_espacio(uint32_t jid, uint32_t tamanio);
@@ -79,9 +82,13 @@ t_list*  memoria_obtener_asignaciones(uint32_t jid);
 int32_t  memoria_obtener_marco_mmu(uint32_t jid, uint32_t nro_pagina);
 bool     memoria_cargar_pagina(uint32_t jid, uint32_t nro_pagina);
 
+// --- Acceso a Memoria Física (Lectura y Escritura) ---
+bool     memoria_leer_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, void* buffer_destino);
+bool     memoria_escribir_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, const void* buffer_origen);
+
 // --- Gestión de Jobs y Páginas ---
 bool               memoria_registrar_job(uint32_t jid);
-void               memoria_deslockear_paginas_job(uint32_t jid);
+bool               memoria_deslockear_paginas_job(uint32_t jid);
 void               memoria_finalizar_job(uint32_t jid);
 t_entrada_pagina*  memoria_agregar_pagina(uint32_t jid, uint32_t slot_offload);
 t_entrada_pagina*  memoria_obtener_entrada_pagina(uint32_t jid, uint32_t nro_pagina);

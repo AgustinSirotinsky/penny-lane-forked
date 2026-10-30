@@ -774,6 +774,24 @@ bool deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uin
     return leer_campo_uint32(stream, size, &offset, jid);
 }
 
+void enviar_placa_respuesta_deslockeo(int socket, int32_t status) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_DESLOCKEO;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
+
 void enviar_placa_finalizar_job(int socket, uint32_t jid) {
     t_paquete* paquete = malloc(sizeof(t_paquete));
     paquete->codigo_operacion = PLACA_FINALIZAR_JOB;

@@ -666,6 +666,202 @@ static void test_placa_socket_obtener_marco_y_cargar_pagina(void) {
     unlink(path_off);
 }
 
+static void test_memoria_lectura_y_escritura_fisica(void) {
+    const char* path_off = "/tmp/test_rw.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64)); // 4 marcos de 64 bytes
+    memoria_usuario_set_retardo_memoria(0); // 0 ms para tests rápidos
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+    CU_ASSERT_EQUAL(memoria_asignar_espacio(1, 128), 0); // 2 páginas: 0 y 1
+
+    // Cargar pág 0 a Marco 0
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 0));
+
+    t_entrada_pagina* e0 = memoria_obtener_entrada_pagina(1, 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e0);
+    CU_ASSERT_FALSE(e0->modificado);
+
+    // 1. Escritura física de datos en dirección 0
+    const char* texto = "HOLA_SISTEMAS_OPERATIVOS";
+    uint32_t len_texto = strlen(texto) + 1;
+    CU_ASSERT_TRUE(memoria_escribir_fisica(1, 0, len_texto, texto));
+
+    // Verificar que e0 se marcó como modificado y usado
+    CU_ASSERT_TRUE(e0->modificado);
+    CU_ASSERT_TRUE(e0->uso);
+
+    // 2. Lectura física de datos desde dirección 0
+    char buf_lectura[64] = {0};
+    CU_ASSERT_TRUE(memoria_leer_fisica(1, 0, len_texto, buf_lectura));
+    CU_ASSERT_STRING_EQUAL(buf_lectura, texto);
+
+    // 3. Escritura y lectura con desplazamiento dentro del marco
+    const char* subtexto = "OFFSET_DATA";
+    uint32_t len_sub = strlen(subtexto) + 1;
+    CU_ASSERT_TRUE(memoria_escribir_fisica(1, 32, len_sub, subtexto));
+
+    char buf_sub[64] = {0};
+    CU_ASSERT_TRUE(memoria_leer_fisica(1, 32, len_sub, buf_sub));
+    CU_ASSERT_STRING_EQUAL(buf_sub, subtexto);
+
+    // 4. Validar rechazo de accesos fuera de rango o con overflow
+    char buf_invalido[16] = {0};
+    // dir_fisica + tamanio > 256
+    CU_ASSERT_FALSE(memoria_leer_fisica(1, 250, 10, buf_invalido));
+    CU_ASSERT_FALSE(memoria_escribir_fisica(1, 250, 10, buf_invalido));
+    // dir_fisica >= 256
+    CU_ASSERT_FALSE(memoria_leer_fisica(1, 256, 1, buf_invalido));
+    CU_ASSERT_FALSE(memoria_escribir_fisica(1, 256, 1, buf_invalido));
+    // overflow
+    CU_ASSERT_FALSE(memoria_leer_fisica(1, UINT32_MAX - 5, 10, buf_invalido));
+    CU_ASSERT_FALSE(memoria_escribir_fisica(1, UINT32_MAX - 5, 10, buf_invalido));
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_memoria_deslockeo_paginas(void) {
+    const char* path_off = "/tmp/test_deslock.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64));
+
+    CU_ASSERT_TRUE(memoria_registrar_job(50));
+    CU_ASSERT_EQUAL(memoria_asignar_espacio(50, 128), 0); // Pág 0 y 1
+
+    CU_ASSERT_TRUE(memoria_cargar_pagina(50, 0));
+    CU_ASSERT_TRUE(memoria_cargar_pagina(50, 1));
+
+    // Lockear pág 0 y pág 1 accediendo via MMU
+    int32_t m0 = memoria_obtener_marco_mmu(50, 0);
+    int32_t m1 = memoria_obtener_marco_mmu(50, 1);
+    CU_ASSERT_EQUAL(m0, 0);
+    CU_ASSERT_EQUAL(m1, 1);
+
+    t_entrada_pagina* e0 = memoria_obtener_entrada_pagina(50, 0);
+    t_entrada_pagina* e1 = memoria_obtener_entrada_pagina(50, 1);
+    t_marco* marco0 = memoria_obtener_marco(0);
+    t_marco* marco1 = memoria_obtener_marco(1);
+
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(marco0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(marco1);
+
+    CU_ASSERT_TRUE(e0->locked);
+    CU_ASSERT_TRUE(e1->locked);
+    CU_ASSERT_TRUE(marco0->locked);
+    CU_ASSERT_TRUE(marco1->locked);
+
+    // Ejecutar deslockeo
+    CU_ASSERT_TRUE(memoria_deslockear_paginas_job(50));
+
+    // Verificar que todas las páginas y marcos están deslockeados
+    CU_ASSERT_FALSE(e0->locked);
+    CU_ASSERT_FALSE(e1->locked);
+    CU_ASSERT_FALSE(marco0->locked);
+    CU_ASSERT_FALSE(marco1->locked);
+
+    // Job inexistente debe devolver false
+    CU_ASSERT_FALSE(memoria_deslockear_paginas_job(9999));
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_placa_socket_leer_escribir_y_deslockeo(void) {
+    const char* path_off = "/tmp/test_sock_rw.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64));
+    memoria_usuario_set_retardo_memoria(0);
+
+    CU_ASSERT_TRUE(memoria_registrar_job(100));
+    CU_ASSERT_EQUAL(memoria_asignar_espacio(100, 64), 0); // Pág 0
+    CU_ASSERT_TRUE(memoria_cargar_pagina(100, 0)); // Marco 0
+
+    // Bloquear pág 0
+    CU_ASSERT_EQUAL(memoria_obtener_marco_mmu(100, 0), 0);
+    t_entrada_pagina* e0 = memoria_obtener_entrada_pagina(100, 0);
+    t_marco* m0 = memoria_obtener_marco(0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(m0);
+    CU_ASSERT_TRUE(e0->locked);
+    CU_ASSERT_TRUE(m0->locked);
+
+    int sv[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    t_cliente_placa* cliente = malloc(sizeof(t_cliente_placa));
+    cliente->socket = sv[0];
+    cliente->modulo = CORE;
+    strcpy(cliente->nombre, "CORE_RW_TEST");
+
+    pthread_t hilo_cliente;
+    pthread_create(&hilo_cliente, NULL, atender_cliente, cliente);
+
+    // 1. Escritura por socket (PLACA_ESCRIBIR_MEMORIA)
+    const char data_envio[] = "SOCKET_RW_SUCCESS";
+    uint32_t tam_envio = sizeof(data_envio);
+    enviar_placa_escribir_memoria(sv[1], 100, 0, tam_envio, data_envio);
+
+    int cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_ESCRIBIR);
+    t_buffer* buf_esc = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_esc);
+    int32_t status_esc = OPERACION_ERROR;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_escribir(buf_esc->stream, buf_esc->size, &status_esc));
+    CU_ASSERT_EQUAL(status_esc, OPERACION_OK);
+    eliminar_buffer(buf_esc);
+
+    CU_ASSERT_TRUE(e0->modificado);
+
+    // 2. Lectura por socket (PLACA_LEER_MEMORIA)
+    enviar_placa_leer_memoria(sv[1], 100, 0, tam_envio);
+
+    cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_LEER);
+    t_buffer* buf_leer = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_leer);
+    void* datos_recibidos = NULL;
+    uint32_t tam_recibido = 0;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_leer(buf_leer->stream, buf_leer->size, &datos_recibidos, &tam_recibido));
+    CU_ASSERT_EQUAL(tam_recibido, tam_envio);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(datos_recibidos);
+    CU_ASSERT_STRING_EQUAL((char*)datos_recibidos, data_envio);
+    free(datos_recibidos);
+    eliminar_buffer(buf_leer);
+
+    // 3. Deslockeo por socket (PLACA_DESLOCKEO_PAGINAS)
+    enviar_placa_deslockeo_paginas(sv[1], 100);
+
+    cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_DESLOCKEO);
+    t_buffer* buf_dl = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_dl);
+    int32_t status_dl = OPERACION_ERROR;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_deslockeo(buf_dl->stream, buf_dl->size, &status_dl));
+    CU_ASSERT_EQUAL(status_dl, OPERACION_OK);
+    eliminar_buffer(buf_dl);
+
+    CU_ASSERT_FALSE(e0->locked);
+    CU_ASSERT_FALSE(m0->locked);
+
+    close(sv[1]);
+    pthread_join(hilo_cliente, NULL);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
 int main(void) {
     placa_logger = log_create("test_placa.log", "TEST_PLACA", 0, LOG_LEVEL_DEBUG);
 
@@ -693,7 +889,10 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_memoria_mmu_obtener_marco_y_page_fault", test_memoria_mmu_obtener_marco_y_page_fault)) ||
         (NULL == CU_add_test(suite, "test_memoria_reemplazo_lru", test_memoria_reemplazo_lru)) ||
         (NULL == CU_add_test(suite, "test_memoria_reemplazo_clock_m", test_memoria_reemplazo_clock_m)) ||
-        (NULL == CU_add_test(suite, "test_placa_socket_obtener_marco_y_cargar_pagina", test_placa_socket_obtener_marco_y_cargar_pagina))) {
+        (NULL == CU_add_test(suite, "test_placa_socket_obtener_marco_y_cargar_pagina", test_placa_socket_obtener_marco_y_cargar_pagina)) ||
+        (NULL == CU_add_test(suite, "test_memoria_lectura_y_escritura_fisica", test_memoria_lectura_y_escritura_fisica)) ||
+        (NULL == CU_add_test(suite, "test_memoria_deslockeo_paginas", test_memoria_deslockeo_paginas)) ||
+        (NULL == CU_add_test(suite, "test_placa_socket_leer_escribir_y_deslockeo", test_placa_socket_leer_escribir_y_deslockeo))) {
         CU_cleanup_registry();
         log_destroy(placa_logger);
         return CU_get_error();

@@ -213,12 +213,48 @@ void* atender_cliente(void* arg) {
                 }
                 break;
             }
+            case PLACA_LEER_MEMORIA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t dir_fisica = 0;
+                    uint32_t tamanio = 0;
+                    if (deserializar_placa_leer_memoria(buffer->stream, buffer->size, &jid, &dir_fisica, &tamanio)) {
+                        void* datos = malloc(tamanio > 0 ? tamanio : 1);
+                        if (datos != NULL && memoria_leer_fisica(jid, dir_fisica, tamanio, datos)) {
+                            enviar_placa_respuesta_leer(socket_cliente, datos, tamanio);
+                        } else {
+                            enviar_placa_respuesta_leer(socket_cliente, NULL, 0);
+                        }
+                        free(datos);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_ESCRIBIR_MEMORIA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t dir_fisica = 0;
+                    uint32_t tamanio = 0;
+                    void* datos = NULL;
+                    if (deserializar_placa_escribir_memoria(buffer->stream, buffer->size, &jid, &dir_fisica, &tamanio, &datos)) {
+                        bool ok = memoria_escribir_fisica(jid, dir_fisica, tamanio, datos);
+                        enviar_placa_respuesta_escribir(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
+                        free(datos);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
             case PLACA_DESLOCKEO_PAGINAS: {
                 t_buffer* buffer = recibir_buffer(socket_cliente);
                 if (buffer != NULL) {
                     uint32_t jid = 0;
                     if (deserializar_placa_deslockeo_paginas(buffer->stream, buffer->size, &jid)) {
-                        memoria_deslockear_paginas_job(jid);
+                        bool ok = memoria_deslockear_paginas_job(jid);
+                        enviar_placa_respuesta_deslockeo(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
                         log_debug(placa_logger, "## JID: %u - Páginas deslockeadas", jid);
                     }
                     eliminar_buffer(buffer);
@@ -265,6 +301,7 @@ void placa_inicializar_estructuras(void) {
     uint32_t tam_offload = 65536;
     uint32_t retardo_offload = 100;
     const char* algoritmo_reemplazo = "CLOCK-M";
+    uint32_t retardo_memoria = 10;
 
     if (placa_config != NULL) {
         if (config_has_property(placa_config, "TAM_MEMORIA")) {
@@ -285,10 +322,14 @@ void placa_inicializar_estructuras(void) {
         if (config_has_property(placa_config, "ALGORITMO_REEMPLAZO")) {
             algoritmo_reemplazo = config_get_string_value(placa_config, "ALGORITMO_REEMPLAZO");
         }
+        if (config_has_property(placa_config, "RETARDO_MEMORIA")) {
+            retardo_memoria = (uint32_t) config_get_int_value(placa_config, "RETARDO_MEMORIA");
+        }
     }
 
     memoria_usuario_inicializar(tam_memoria, tam_pagina);
     memoria_usuario_set_algoritmo_reemplazo(algoritmo_reemplazo);
+    memoria_usuario_set_retardo_memoria(retardo_memoria);
     offload_inicializar(path_offload, tam_offload, tam_pagina, retardo_offload);
 }
 
