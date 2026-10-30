@@ -358,3 +358,437 @@ void enviar_interrupcion(int socket_core, uint32_t jid) {
     enviar_paquete(paquete, socket_core);
     eliminar_paquete(paquete);
 }
+
+// --- Helpers de Serialización / Deserialización Primitiva ---
+
+void buffer_empaquetar_uint32(t_buffer* buffer, uint32_t valor) {
+    if (buffer == NULL) return;
+    buffer->stream = realloc(buffer->stream, buffer->size + sizeof(uint32_t));
+    memcpy((char*)buffer->stream + buffer->size, &valor, sizeof(uint32_t));
+    buffer->size += sizeof(uint32_t);
+}
+
+bool buffer_desempaquetar_uint32(const void* stream, uint32_t size, uint32_t* offset, uint32_t* valor) {
+    if (stream == NULL || offset == NULL || valor == NULL) return false;
+    if (*offset + sizeof(uint32_t) > size) return false;
+    memcpy(valor, (const char*)stream + *offset, sizeof(uint32_t));
+    *offset += sizeof(uint32_t);
+    return true;
+}
+
+void buffer_empaquetar_int32(t_buffer* buffer, int32_t valor) {
+    if (buffer == NULL) return;
+    buffer->stream = realloc(buffer->stream, buffer->size + sizeof(int32_t));
+    memcpy((char*)buffer->stream + buffer->size, &valor, sizeof(int32_t));
+    buffer->size += sizeof(int32_t);
+}
+
+bool buffer_desempaquetar_int32(const void* stream, uint32_t size, uint32_t* offset, int32_t* valor) {
+    if (stream == NULL || offset == NULL || valor == NULL) return false;
+    if (*offset + sizeof(int32_t) > size) return false;
+    memcpy(valor, (const char*)stream + *offset, sizeof(int32_t));
+    *offset += sizeof(int32_t);
+    return true;
+}
+
+void buffer_empaquetar_string(t_buffer* buffer, const char* str) {
+    if (buffer == NULL) return;
+    const char* s = (str != NULL) ? str : "";
+    uint32_t len = (uint32_t)strlen(s) + 1;
+    buffer_empaquetar_uint32(buffer, len);
+    buffer->stream = realloc(buffer->stream, buffer->size + len);
+    memcpy((char*)buffer->stream + buffer->size, s, len);
+    buffer->size += len;
+}
+
+bool buffer_desempaquetar_string(const void* stream, uint32_t size, uint32_t* offset, char** str) {
+    if (stream == NULL || offset == NULL || str == NULL) return false;
+    uint32_t len = 0;
+    if (!buffer_desempaquetar_uint32(stream, size, offset, &len)) return false;
+    if (*offset + len > size) return false;
+    *str = malloc(len);
+    memcpy(*str, (const char*)stream + *offset, len);
+    (*str)[len - 1] = '\0';
+    *offset += len;
+    return true;
+}
+
+void buffer_empaquetar_bytes(t_buffer* buffer, const void* datos, uint32_t tamanio) {
+    if (buffer == NULL) return;
+    if (datos == NULL || tamanio == 0) return;
+    buffer->stream = realloc(buffer->stream, buffer->size + tamanio);
+    memcpy((char*)buffer->stream + buffer->size, datos, tamanio);
+    buffer->size += tamanio;
+}
+
+bool buffer_desempaquetar_bytes(const void* stream, uint32_t size, uint32_t* offset, void* destino, uint32_t tamanio) {
+    if (stream == NULL || offset == NULL || destino == NULL) return false;
+    if (*offset + tamanio > size) return false;
+    memcpy(destino, (const char*)stream + *offset, tamanio);
+    *offset += tamanio;
+    return true;
+}
+
+bool buffer_desempaquetar_bytes_alloc(const void* stream, uint32_t size, uint32_t* offset, void** destino, uint32_t tamanio) {
+    if (stream == NULL || offset == NULL || destino == NULL) return false;
+    if (*offset + tamanio > size) return false;
+    *destino = malloc(tamanio);
+    memcpy(*destino, (const char*)stream + *offset, tamanio);
+    *offset += tamanio;
+    return true;
+}
+
+// Helper interno: Lee uint32 soportando tanto formato directo como formato agregar_a_paquete (con prefijo int tamanio)
+static bool leer_campo_uint32(const void* stream, uint32_t size, uint32_t* offset, uint32_t* valor) {
+    if (stream == NULL || offset == NULL || valor == NULL || *offset >= size) return false;
+
+    if (*offset + sizeof(int) + sizeof(uint32_t) <= size) {
+        int tamanio_campo = 0;
+        memcpy(&tamanio_campo, (const char*)stream + *offset, sizeof(int));
+        if (tamanio_campo == (int)sizeof(uint32_t)) {
+            *offset += sizeof(int);
+            memcpy(valor, (const char*)stream + *offset, sizeof(uint32_t));
+            *offset += sizeof(uint32_t);
+            return true;
+        }
+    }
+
+    if (*offset + sizeof(uint32_t) <= size) {
+        memcpy(valor, (const char*)stream + *offset, sizeof(uint32_t));
+        *offset += sizeof(uint32_t);
+        return true;
+    }
+    return false;
+}
+
+// Helper interno: Lee int32 soportando tanto formato directo como formato agregar_a_paquete
+static bool leer_campo_int32(const void* stream, uint32_t size, uint32_t* offset, int32_t* valor) {
+    if (stream == NULL || offset == NULL || valor == NULL || *offset >= size) return false;
+
+    if (*offset + sizeof(int) + sizeof(int32_t) <= size) {
+        int tamanio_campo = 0;
+        memcpy(&tamanio_campo, (const char*)stream + *offset, sizeof(int));
+        if (tamanio_campo == (int)sizeof(int32_t)) {
+            *offset += sizeof(int);
+            memcpy(valor, (const char*)stream + *offset, sizeof(int32_t));
+            *offset += sizeof(int32_t);
+            return true;
+        }
+    }
+
+    if (*offset + sizeof(int32_t) <= size) {
+        memcpy(valor, (const char*)stream + *offset, sizeof(int32_t));
+        *offset += sizeof(int32_t);
+        return true;
+    }
+    return false;
+}
+
+// --- Protocolo Placa ---
+
+void enviar_placa_asignar_espacio(int socket, uint32_t jid, uint32_t tamanio) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_ASIGNAR_ESPACIO;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 2 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &tamanio, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_asignar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* tamanio) {
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, tamanio)) return false;
+    return true;
+}
+
+void enviar_placa_respuesta_asignar(int socket, uint32_t direccion_logica) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_ASIGNAR;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(uint32_t);
+    paquete->buffer->stream = malloc(sizeof(uint32_t));
+
+    memcpy(paquete->buffer->stream, &direccion_logica, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_asignar(const void* stream, uint32_t size, uint32_t* direccion_logica) {
+    uint32_t offset = 0;
+    return leer_campo_uint32(stream, size, &offset, direccion_logica);
+}
+
+void enviar_placa_liberar_espacio(int socket, uint32_t jid, uint32_t direccion_logica) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_LIBERAR_ESPACIO;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 2 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &direccion_logica, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_liberar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* direccion_logica) {
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, direccion_logica)) return false;
+    return true;
+}
+
+void enviar_placa_respuesta_liberar(int socket, int32_t status) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_LIBERAR;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_liberar(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
+
+void enviar_placa_obtener_marco(int socket, uint32_t jid, uint32_t nro_pagina) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_OBTENER_MARCO;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 2 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &nro_pagina, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_obtener_marco(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina) {
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, nro_pagina)) return false;
+    return true;
+}
+
+void enviar_placa_respuesta_marco(int socket, int32_t nro_marco) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_MARCO;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &nro_marco, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_marco(const void* stream, uint32_t size, int32_t* nro_marco) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, nro_marco);
+}
+
+void enviar_placa_carga_pagina(int socket, uint32_t jid, uint32_t nro_pagina) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_CARGA_PAGINA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 2 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &nro_pagina, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_carga_pagina(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina) {
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, nro_pagina)) return false;
+    return true;
+}
+
+void enviar_placa_respuesta_carga(int socket, int32_t status) {
+    // Para compatibilidad con clientes que esperan tanto paquete como raw int:
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_CARGA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_carga(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
+
+void enviar_placa_leer_memoria(int socket, uint32_t jid, uint32_t dir_fisica, uint32_t tamanio) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_LEER_MEMORIA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 3 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &dir_fisica, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + 2 * sizeof(uint32_t), &tamanio, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_leer_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio) {
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, dir_fisica)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, tamanio)) return false;
+    return true;
+}
+
+void enviar_placa_respuesta_leer(int socket, const void* datos, uint32_t tamanio) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_LEER;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tamanio;
+    paquete->buffer->stream = malloc(tamanio > 0 ? tamanio : 1);
+    if (datos != NULL && tamanio > 0) {
+        memcpy(paquete->buffer->stream, datos, tamanio);
+    }
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_leer(const void* stream, uint32_t size, void** datos, uint32_t* tamanio) {
+    if (datos == NULL || tamanio == NULL) return false;
+    *tamanio = size;
+    if (size == 0) {
+        *datos = NULL;
+        return true;
+    }
+    *datos = malloc(size);
+    if (*datos == NULL) return false;
+    memcpy(*datos, stream, size);
+    return true;
+}
+
+void enviar_placa_escribir_memoria(int socket, uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, const void* datos) {
+    uint32_t total = 3 * sizeof(uint32_t) + tamanio;
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_ESCRIBIR_MEMORIA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)total;
+    paquete->buffer->stream = malloc(total);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &dir_fisica, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + 2 * sizeof(uint32_t), &tamanio, sizeof(uint32_t));
+    if (datos != NULL && tamanio > 0) {
+        memcpy((char*)paquete->buffer->stream + 3 * sizeof(uint32_t), datos, tamanio);
+    }
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_escribir_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio, void** datos) {
+    if (datos == NULL || jid == NULL || dir_fisica == NULL || tamanio == NULL) return false;
+    uint32_t offset = 0;
+    if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, dir_fisica)) return false;
+    if (!leer_campo_uint32(stream, size, &offset, tamanio)) return false;
+
+    // Si viene empaquetado con agregar_a_paquete, los datos tendrán un prefijo int de longitud
+    if (offset + sizeof(int) + *tamanio <= size) {
+        int tamanio_campo = 0;
+        memcpy(&tamanio_campo, (const char*)stream + offset, sizeof(int));
+        if (tamanio_campo == (int)*tamanio) {
+            offset += sizeof(int);
+        }
+    }
+
+    if (offset + *tamanio > size) return false;
+
+    *datos = malloc(*tamanio > 0 ? *tamanio : 1);
+    if (*datos == NULL) return false;
+    if (*tamanio > 0) {
+        memcpy(*datos, (const char*)stream + offset, *tamanio);
+    }
+    return true;
+}
+
+void enviar_placa_respuesta_escribir(int socket, int32_t status) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_ESCRIBIR;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_escribir(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
+
+void enviar_placa_deslockeo_paginas(int socket, uint32_t jid) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_DESLOCKEO_PAGINAS;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(uint32_t);
+    paquete->buffer->stream = malloc(sizeof(uint32_t));
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uint32_t* jid) {
+    uint32_t offset = 0;
+    return leer_campo_uint32(stream, size, &offset, jid);
+}
+
+void enviar_placa_finalizar_job(int socket, uint32_t jid) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(uint32_t);
+    paquete->buffer->stream = malloc(sizeof(uint32_t));
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid) {
+    uint32_t offset = 0;
+    return leer_campo_uint32(stream, size, &offset, jid);
+}
+

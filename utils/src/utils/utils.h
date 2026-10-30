@@ -26,11 +26,45 @@ typedef enum {
     PAQUETE,
     DESPACHO_JOB,
     DESALOJO_JOB,
+    INTERRUPCION,
+
+    // Placa <-> Core / Planificador (Base e Instrucciones)
+    CREACION_JOB,
     FETCH_INSTRUCCION,
     RESPUESTA_INSTRUCCION,
-    INTERRUPCION,
-    CREACION_JOB
+
+    // Interfaz Placa-Core / Placa-Planificador (Memoria y Paginación)
+    PLACA_ASIGNAR_ESPACIO,
+    PLACA_RESPUESTA_ASIGNAR,
+    PLACA_LIBERAR_ESPACIO,
+    PLACA_RESPUESTA_LIBERAR,
+    PLACA_OBTENER_MARCO,
+    PLACA_RESPUESTA_MARCO,
+    PLACA_CARGA_PAGINA,
+    PLACA_RESPUESTA_CARGA,
+    PLACA_LEER_MEMORIA,
+    PLACA_RESPUESTA_LEER,
+    PLACA_ESCRIBIR_MEMORIA,
+    PLACA_RESPUESTA_ESCRIBIR,
+    PLACA_DESLOCKEO_PAGINAS,
+    PLACA_FINALIZAR_JOB,
+
+    // Códigos de estado / control
+    OPERACION_OK,
+    OPERACION_ERROR,
+    PAGE_FAULT_DETECTADO,
+
+    // Storage <-> Planificador
+    STORAGE_GUARDAR_CHECKPOINT,
+    STORAGE_CARGAR_CHECKPOINT,
+    STORAGE_ELIMINAR_CHECKPOINT
 } op_code;
+
+// Estructura utilitaria para rangos de direcciones físicas traducidas
+typedef struct __attribute__((packed)) {
+    uint32_t direccion_fisica;
+    uint32_t tamanio;
+} t_rango_direccion_fisica;
 
 // Identificador del módulo que se conecta (se envía en el handshake).
 typedef enum {
@@ -92,5 +126,56 @@ bool    deserializar_creacion_job(const void* stream, uint32_t size, uint32_t* j
 
 // --- Interrupciones ---
 void    enviar_interrupcion(int socket_core, uint32_t jid);
+
+// --- Helpers de Serialización / Deserialización Primitiva ---
+void buffer_empaquetar_uint32(t_buffer* buffer, uint32_t valor);
+bool buffer_desempaquetar_uint32(const void* stream, uint32_t size, uint32_t* offset, uint32_t* valor);
+
+void buffer_empaquetar_int32(t_buffer* buffer, int32_t valor);
+bool buffer_desempaquetar_int32(const void* stream, uint32_t size, uint32_t* offset, int32_t* valor);
+
+void buffer_empaquetar_string(t_buffer* buffer, const char* str);
+bool buffer_desempaquetar_string(const void* stream, uint32_t size, uint32_t* offset, char** str);
+
+void buffer_empaquetar_bytes(t_buffer* buffer, const void* datos, uint32_t tamanio);
+bool buffer_desempaquetar_bytes(const void* stream, uint32_t size, uint32_t* offset, void* destino, uint32_t tamanio);
+bool buffer_desempaquetar_bytes_alloc(const void* stream, uint32_t size, uint32_t* offset, void** destino, uint32_t tamanio);
+
+// --- Protocolo Placa ---
+void    enviar_placa_asignar_espacio(int socket, uint32_t jid, uint32_t tamanio);
+bool    deserializar_placa_asignar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* tamanio);
+void    enviar_placa_respuesta_asignar(int socket, uint32_t direccion_logica);
+bool    deserializar_placa_respuesta_asignar(const void* stream, uint32_t size, uint32_t* direccion_logica);
+
+void    enviar_placa_liberar_espacio(int socket, uint32_t jid, uint32_t direccion_logica);
+bool    deserializar_placa_liberar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* direccion_logica);
+void    enviar_placa_respuesta_liberar(int socket, int32_t status);
+bool    deserializar_placa_respuesta_liberar(const void* stream, uint32_t size, int32_t* status);
+
+void    enviar_placa_obtener_marco(int socket, uint32_t jid, uint32_t nro_pagina);
+bool    deserializar_placa_obtener_marco(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina);
+void    enviar_placa_respuesta_marco(int socket, int32_t nro_marco);
+bool    deserializar_placa_respuesta_marco(const void* stream, uint32_t size, int32_t* nro_marco);
+
+void    enviar_placa_carga_pagina(int socket, uint32_t jid, uint32_t nro_pagina);
+bool    deserializar_placa_carga_pagina(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina);
+void    enviar_placa_respuesta_carga(int socket, int32_t status);
+bool    deserializar_placa_respuesta_carga(const void* stream, uint32_t size, int32_t* status);
+
+void    enviar_placa_leer_memoria(int socket, uint32_t jid, uint32_t dir_fisica, uint32_t tamanio);
+bool    deserializar_placa_leer_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio);
+void    enviar_placa_respuesta_leer(int socket, const void* datos, uint32_t tamanio);
+bool    deserializar_placa_respuesta_leer(const void* stream, uint32_t size, void** datos, uint32_t* tamanio);
+
+void    enviar_placa_escribir_memoria(int socket, uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, const void* datos);
+bool    deserializar_placa_escribir_memoria(const void* stream, uint32_t size, uint32_t* jid, uint32_t* dir_fisica, uint32_t* tamanio, void** datos);
+void    enviar_placa_respuesta_escribir(int socket, int32_t status);
+bool    deserializar_placa_respuesta_escribir(const void* stream, uint32_t size, int32_t* status);
+
+void    enviar_placa_deslockeo_paginas(int socket, uint32_t jid);
+bool    deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uint32_t* jid);
+
+void    enviar_placa_finalizar_job(int socket, uint32_t jid);
+bool    deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid);
 
 #endif

@@ -100,6 +100,325 @@ static void test_placa_socket_fetch(void) {
     unlink(path_temp);
 }
 
+static void test_memoria_usuario_estructuras_base(void) {
+    bool ok = memoria_usuario_inicializar(4096, 64);
+    CU_ASSERT_TRUE(ok);
+    CU_ASSERT_TRUE(memoria_usuario_esta_inicializada());
+
+    CU_ASSERT_EQUAL(memoria_marcos_totales(), 64);
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 64);
+    CU_ASSERT_EQUAL(memoria_marcos_ocupados(), 0);
+    CU_ASSERT_EQUAL(memoria_marcos_lockeados(), 0);
+    CU_ASSERT_EQUAL(memoria_cantidad_jobs(), 0);
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+    CU_ASSERT_EQUAL(memoria_cantidad_jobs(), 1);
+
+    t_entrada_pagina* p0 = memoria_agregar_pagina(1, 100);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(p0);
+    CU_ASSERT_EQUAL(p0->nro_pagina, 0);
+    CU_ASSERT_FALSE(p0->presente);
+    CU_ASSERT_EQUAL(p0->nro_marco, -1);
+    CU_ASSERT_EQUAL(p0->slot_offload, 100);
+
+    t_entrada_pagina* p1 = memoria_agregar_pagina(1, 101);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(p1);
+    CU_ASSERT_EQUAL(p1->nro_pagina, 1);
+    CU_ASSERT_FALSE(p1->presente);
+    CU_ASSERT_EQUAL(p1->nro_marco, -1);
+    CU_ASSERT_EQUAL(p1->slot_offload, 101);
+
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(1), 2);
+    CU_ASSERT_EQUAL(memoria_paginas_residentes_job(1), 0);
+
+    t_entrada_pagina* p_get0 = memoria_obtener_entrada_pagina(1, 0);
+    CU_ASSERT_PTR_EQUAL(p_get0, p0);
+    t_entrada_pagina* p_get1 = memoria_obtener_entrada_pagina(1, 1);
+    CU_ASSERT_PTR_EQUAL(p_get1, p1);
+    t_entrada_pagina* p_get2 = memoria_obtener_entrada_pagina(1, 2);
+    CU_ASSERT_PTR_NULL(p_get2);
+
+    void* ptr_m0 = memoria_obtener_puntero_marco(0);
+    CU_ASSERT_PTR_NOT_NULL(ptr_m0);
+    void* ptr_m63 = memoria_obtener_puntero_marco(63);
+    CU_ASSERT_PTR_NOT_NULL(ptr_m63);
+    void* ptr_m64 = memoria_obtener_puntero_marco(64);
+    CU_ASSERT_PTR_NULL(ptr_m64);
+
+    memoria_usuario_destruir();
+    CU_ASSERT_FALSE(memoria_usuario_esta_inicializada());
+}
+
+static void test_memoria_usuario_locking_y_deslockeo(void) {
+    CU_ASSERT_TRUE(memoria_usuario_inicializar(4096, 64));
+
+    CU_ASSERT_TRUE(memoria_registrar_job(10));
+    t_entrada_pagina* p0 = memoria_agregar_pagina(10, 50);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(p0);
+
+    // Simular que la página 0 se cargó en el marco 5 y se lockeó por traducción MMU
+    p0->presente = true;
+    p0->nro_marco = 5;
+    p0->locked = true;
+    t_marco* m5 = memoria_obtener_marco(5);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(m5);
+    m5->libre = false;
+    m5->locked = true;
+    m5->jid_duenio = 10;
+    m5->nro_pagina = 0;
+
+    CU_ASSERT_EQUAL(memoria_marcos_lockeados(), 1);
+    CU_ASSERT_EQUAL(memoria_marcos_ocupados(), 1);
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 63);
+    CU_ASSERT_EQUAL(memoria_paginas_residentes_job(10), 1);
+
+    // Deslockear páginas del Job 10
+    memoria_deslockear_paginas_job(10);
+
+    CU_ASSERT_FALSE(p0->locked);
+    CU_ASSERT_FALSE(m5->locked);
+    CU_ASSERT_EQUAL(memoria_marcos_lockeados(), 0);
+    CU_ASSERT_EQUAL(memoria_marcos_ocupados(), 1);
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 63);
+
+    memoria_usuario_destruir();
+}
+
+static void test_memoria_usuario_finalizar_job(void) {
+    CU_ASSERT_TRUE(memoria_usuario_inicializar(4096, 64));
+
+    CU_ASSERT_TRUE(memoria_registrar_job(20));
+    t_entrada_pagina* p0 = memoria_agregar_pagina(20, 10);
+    t_entrada_pagina* p1 = memoria_agregar_pagina(20, 11);
+    (void)memoria_agregar_pagina(20, 12); // p2 en offload
+
+    // Mapear p0 a marco 2 y p1 a marco 4
+    p0->presente = true;
+    p0->nro_marco = 2;
+    t_marco* m2 = memoria_obtener_marco(2);
+    m2->libre = false;
+    m2->jid_duenio = 20;
+    m2->nro_pagina = 0;
+
+    p1->presente = true;
+    p1->nro_marco = 4;
+    t_marco* m4 = memoria_obtener_marco(4);
+    m4->libre = false;
+    m4->jid_duenio = 20;
+    m4->nro_pagina = 1;
+
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 62);
+    CU_ASSERT_EQUAL(memoria_cantidad_jobs(), 1);
+
+    // Finalizar Job 20
+    memoria_finalizar_job(20);
+
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 64);
+    CU_ASSERT_TRUE(m2->libre);
+    CU_ASSERT_TRUE(m4->libre);
+    CU_ASSERT_EQUAL(memoria_cantidad_jobs(), 0);
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(20), 0);
+
+    memoria_usuario_destruir();
+}
+
+static void test_offload_inicializacion_y_escritura_lectura(void) {
+    const char* path_off = "/tmp/test_offload_unit.dat";
+    unlink(path_off);
+
+    bool ok = offload_inicializar(path_off, 256, 64, 0);
+    CU_ASSERT_TRUE(ok);
+    CU_ASSERT_TRUE(offload_esta_inicializado());
+
+    CU_ASSERT_EQUAL(offload_slots_totales(), 4);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 4);
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 0);
+    CU_ASSERT_EQUAL(offload_tam_total(), 256);
+
+    // Verificar tamaño real del archivo en disco
+    struct stat st;
+    CU_ASSERT_EQUAL(stat(path_off, &st), 0);
+    CU_ASSERT_EQUAL(st.st_size, 256);
+
+    // Escritura y lectura en slot 1
+    char buf_escritura[64];
+    memset(buf_escritura, 'A', sizeof(buf_escritura));
+    CU_ASSERT_TRUE(offload_escribir_pagina(1, buf_escritura));
+
+    char buf_lectura[64];
+    memset(buf_lectura, 0, sizeof(buf_lectura));
+    CU_ASSERT_TRUE(offload_leer_pagina(1, buf_lectura));
+    CU_ASSERT_EQUAL(memcmp(buf_escritura, buf_lectura, 64), 0);
+
+    // Reserva manual de slots
+    int32_t s0 = offload_reservar_slot();
+    CU_ASSERT_EQUAL(s0, 0);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 3);
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 1);
+
+    offload_liberar_slot(0);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 4);
+
+    offload_destruir();
+    CU_ASSERT_FALSE(offload_esta_inicializado());
+    unlink(path_off);
+}
+
+static void test_memoria_alloc_exitosa_y_fallo_espacio(void) {
+    const char* path_off = "/tmp/test_offload_alloc.dat";
+    unlink(path_off);
+
+    CU_ASSERT_TRUE(offload_inicializar(path_off, 256, 64, 0)); // 4 slots totales
+    CU_ASSERT_TRUE(memoria_usuario_inicializar(256, 64));      // 4 marcos totales
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+
+    // ALLOC 1: 100 bytes -> 2 páginas lógicas (slots 0 y 1). dir_logica inicial = 0.
+    uint32_t dir1 = memoria_asignar_espacio(1, 100);
+    CU_ASSERT_EQUAL(dir1, 0);
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 2);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 2);
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(1), 2);
+
+    // ALLOC 2: 64 bytes -> 1 página lógica (slot 2). dir_logica inicial = 2 * 64 = 128.
+    uint32_t dir2 = memoria_asignar_espacio(1, 64);
+    CU_ASSERT_EQUAL(dir2, 128);
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 3);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 1);
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(1), 3);
+
+    // ALLOC 3: 128 bytes -> requiere 2 páginas, pero solo queda 1 slot libre en Offload.
+    // Debe fallar y retornar UINT32_MAX.
+    uint32_t dir_fallo = memoria_asignar_espacio(1, 128);
+    CU_ASSERT_EQUAL(dir_fallo, UINT32_MAX);
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 3);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 1);
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(1), 3);
+
+    // ALLOC 4: 64 bytes -> 1 página. Queda exactamente 1 slot libre. Debe tener éxito.
+    uint32_t dir3 = memoria_asignar_espacio(1, 64);
+    CU_ASSERT_EQUAL(dir3, 192); // Página 3 * 64 = 192
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 4);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 0);
+    CU_ASSERT_EQUAL(memoria_cantidad_paginas_job(1), 4);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_memoria_free_liberacion_correcta(void) {
+    const char* path_off = "/tmp/test_offload_free.dat";
+    unlink(path_off);
+
+    CU_ASSERT_TRUE(offload_inicializar(path_off, 256, 64, 0)); // 4 slots
+    CU_ASSERT_TRUE(memoria_usuario_inicializar(256, 64));      // 4 marcos
+
+    CU_ASSERT_TRUE(memoria_registrar_job(5));
+
+    // ALLOC: 128 bytes (2 páginas, dir_logica 0)
+    uint32_t dir0 = memoria_asignar_espacio(5, 128);
+    CU_ASSERT_EQUAL(dir0, 0);
+
+    // ALLOC: 64 bytes (1 página, dir_logica 128)
+    uint32_t dir1 = memoria_asignar_espacio(5, 64);
+    CU_ASSERT_EQUAL(dir1, 128);
+
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 3);
+
+    // Simular que la página 0 se encuentra residente en marco 1
+    t_entrada_pagina* p0 = memoria_obtener_entrada_pagina(5, 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(p0);
+    p0->presente = true;
+    p0->nro_marco = 1;
+    t_marco* m1 = memoria_obtener_marco(1);
+    m1->libre = false;
+    m1->jid_duenio = 5;
+    m1->nro_pagina = 0;
+
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 3);
+
+    // Liberación inválida: dirección no alineada
+    CU_ASSERT_FALSE(memoria_liberar_espacio(5, 10));
+
+    // Liberación inválida: dirección que no corresponde al inicio de una asignación
+    CU_ASSERT_FALSE(memoria_liberar_espacio(5, 64));
+
+    // Liberación exitosa de dir_logica 0 (libera 2 páginas: marco 1 y slots 0 y 1 de Offload)
+    CU_ASSERT_TRUE(memoria_liberar_espacio(5, 0));
+
+    // El marco 1 debe quedar libre y limpio
+    CU_ASSERT_TRUE(m1->libre);
+    CU_ASSERT_EQUAL(memoria_marcos_libres(), 4);
+
+    // Los 2 slots de Offload deben quedar liberados (quedando solo el de la segunda asignación)
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 1);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 3);
+
+    // Liberar la segunda asignación
+    CU_ASSERT_TRUE(memoria_liberar_espacio(5, 128));
+    CU_ASSERT_EQUAL(offload_slots_ocupados(), 0);
+    CU_ASSERT_EQUAL(offload_slots_libres(), 4);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_placa_socket_alloc_y_free(void) {
+    const char* path_off = "/tmp/test_offload_sock.dat";
+    unlink(path_off);
+
+    CU_ASSERT_TRUE(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE(memoria_usuario_inicializar(1024, 64));
+
+    CU_ASSERT_TRUE(memoria_registrar_job(42));
+
+    int sv[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    t_cliente_placa* cliente = malloc(sizeof(t_cliente_placa));
+    cliente->socket = sv[0];
+    cliente->modulo = CORE;
+    strcpy(cliente->nombre, "CORE_ALLOC_TEST");
+
+    pthread_t hilo_cliente;
+    pthread_create(&hilo_cliente, NULL, atender_cliente, cliente);
+
+    // 1. Enviar PLACA_ASIGNAR_ESPACIO (JID 42, tamaño 128)
+    enviar_placa_asignar_espacio(sv[1], 42, 128);
+
+    int cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_ASIGNAR);
+    t_buffer* buf_asig = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_asig);
+    uint32_t dir_res = UINT32_MAX;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_asignar(buf_asig->stream, buf_asig->size, &dir_res));
+    CU_ASSERT_EQUAL(dir_res, 0);
+    eliminar_buffer(buf_asig);
+
+    // 2. Enviar PLACA_LIBERAR_ESPACIO (JID 42, dir_logica 0)
+    enviar_placa_liberar_espacio(sv[1], 42, 0);
+
+    cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_LIBERAR);
+    t_buffer* buf_lib = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_lib);
+    int32_t status_lib = OPERACION_ERROR;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_liberar(buf_lib->stream, buf_lib->size, &status_lib));
+    CU_ASSERT_EQUAL(status_lib, OPERACION_OK);
+    eliminar_buffer(buf_lib);
+
+    close(sv[1]);
+    pthread_join(hilo_cliente, NULL);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
 int main(void) {
     placa_logger = log_create("test_placa.log", "TEST_PLACA", 0, LOG_LEVEL_DEBUG);
 
@@ -108,7 +427,7 @@ int main(void) {
         return CU_get_error();
     }
 
-    CU_pSuite suite = CU_add_suite("Suite_Placa_Fetch", NULL, NULL);
+    CU_pSuite suite = CU_add_suite("Suite_Placa_Memoria", NULL, NULL);
     if (suite == NULL) {
         CU_cleanup_registry();
         log_destroy(placa_logger);
@@ -116,7 +435,14 @@ int main(void) {
     }
 
     if ((NULL == CU_add_test(suite, "test_placa_registrar_y_obtener_instrucciones", test_placa_registrar_y_obtener_instrucciones)) ||
-        (NULL == CU_add_test(suite, "test_placa_socket_fetch", test_placa_socket_fetch))) {
+        (NULL == CU_add_test(suite, "test_placa_socket_fetch", test_placa_socket_fetch)) ||
+        (NULL == CU_add_test(suite, "test_memoria_usuario_estructuras_base", test_memoria_usuario_estructuras_base)) ||
+        (NULL == CU_add_test(suite, "test_memoria_usuario_locking_y_deslockeo", test_memoria_usuario_locking_y_deslockeo)) ||
+        (NULL == CU_add_test(suite, "test_memoria_usuario_finalizar_job", test_memoria_usuario_finalizar_job)) ||
+        (NULL == CU_add_test(suite, "test_offload_inicializacion_y_escritura_lectura", test_offload_inicializacion_y_escritura_lectura)) ||
+        (NULL == CU_add_test(suite, "test_memoria_alloc_exitosa_y_fallo_espacio", test_memoria_alloc_exitosa_y_fallo_espacio)) ||
+        (NULL == CU_add_test(suite, "test_memoria_free_liberacion_correcta", test_memoria_free_liberacion_correcta)) ||
+        (NULL == CU_add_test(suite, "test_placa_socket_alloc_y_free", test_placa_socket_alloc_y_free))) {
         CU_cleanup_registry();
         log_destroy(placa_logger);
         return CU_get_error();

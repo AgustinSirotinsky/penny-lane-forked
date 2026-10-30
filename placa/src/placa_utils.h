@@ -12,6 +12,8 @@
 #include <commons/string.h>
 #include <commons/collections/dictionary.h>
 #include <utils/utils.h>
+#include "memoria_usuario.h"
+#include "offload.h"
 
 // --- Estructuras para clientes ---
 typedef struct {
@@ -32,6 +34,7 @@ void* atender_cliente(void* arg);
 void   placa_inicializar_estructuras(void);
 void   placa_destruir_estructuras(void);
 void   placa_registrar_job(uint32_t jid, const char* path_script);
+void   placa_desregistrar_job(uint32_t jid);
 char*  placa_obtener_instruccion(uint32_t jid, uint32_t pc);
 
 #endif
