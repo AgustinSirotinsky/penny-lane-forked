@@ -419,6 +419,253 @@ static void test_placa_socket_alloc_y_free(void) {
     unlink(path_off);
 }
 
+static void test_memoria_mmu_obtener_marco_y_page_fault(void) {
+    const char* path_off = "/tmp/test_mmu_pf.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64)); // 4 marcos
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+    uint32_t dir = memoria_asignar_espacio(1, 128); // 2 páginas: 0 y 1
+    CU_ASSERT_EQUAL(dir, 0);
+
+    // 1. Obtener marco de página 0 aún no cargada -> Page Fault (-1)
+    int32_t marco_pf = memoria_obtener_marco_mmu(1, 0);
+    CU_ASSERT_EQUAL(marco_pf, -1);
+
+    // 2. Cargar página 0 a memoria
+    bool cargada = memoria_cargar_pagina(1, 0);
+    CU_ASSERT_TRUE(cargada);
+
+    // 3. Obtener marco ahora que está presente -> Debe devolver marco 0 y lockearlo
+    int32_t marco_ok = memoria_obtener_marco_mmu(1, 0);
+    CU_ASSERT_EQUAL(marco_ok, 0);
+
+    t_entrada_pagina* entrada0 = memoria_obtener_entrada_pagina(1, 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(entrada0);
+    CU_ASSERT_TRUE(entrada0->locked);
+    CU_ASSERT_TRUE(entrada0->uso);
+
+    t_marco* m0 = memoria_obtener_marco(0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(m0);
+    CU_ASSERT_TRUE(m0->locked);
+
+    // 4. Deslockeo de páginas del Job
+    memoria_deslockear_paginas_job(1);
+    CU_ASSERT_FALSE(entrada0->locked);
+    CU_ASSERT_FALSE(m0->locked);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_memoria_reemplazo_lru(void) {
+    const char* path_off = "/tmp/test_lru.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(128, 64)); // 2 marcos: 0 y 1
+    memoria_usuario_set_algoritmo_reemplazo("LRU");
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+    uint32_t dir = memoria_asignar_espacio(1, 192); // 3 páginas: 0, 1, 2
+    CU_ASSERT_EQUAL(dir, 0);
+
+    // Cargar pág 0 -> Marco 0
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 0));
+    // Cargar pág 1 -> Marco 1
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 1));
+
+    t_entrada_pagina* e0 = memoria_obtener_entrada_pagina(1, 0);
+    t_entrada_pagina* e1 = memoria_obtener_entrada_pagina(1, 1);
+    t_entrada_pagina* e2 = memoria_obtener_entrada_pagina(1, 2);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e2);
+
+    CU_ASSERT_TRUE(e0->presente && e0->nro_marco == 0);
+    CU_ASSERT_TRUE(e1->presente && e1->nro_marco == 1);
+    CU_ASSERT_FALSE(e2->presente);
+
+    // Esperar un breve instante y acceder a pág 0 via MMU para renovar su timestamp
+    usleep(5000);
+    int32_t m_acc = memoria_obtener_marco_mmu(1, 0);
+    CU_ASSERT_EQUAL(m_acc, 0);
+
+    // Deslockear para que ambas páginas sean candidatas a reemplazo
+    memoria_deslockear_paginas_job(1);
+
+    // Marco 1 (pág 1) tiene el timestamp más antiguo.
+    // Cargar pág 2 debe expulsar pág 1 del Marco 1
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 2));
+
+    CU_ASSERT_TRUE(e0->presente && e0->nro_marco == 0);
+    CU_ASSERT_FALSE(e1->presente && e1->nro_marco == -1);
+    CU_ASSERT_TRUE(e2->presente && e2->nro_marco == 1);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_memoria_reemplazo_clock_m(void) {
+    const char* path_off = "/tmp/test_clockm.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(128, 64)); // 2 marcos: 0 y 1
+    memoria_usuario_set_algoritmo_reemplazo("CLOCK-M");
+
+    CU_ASSERT_TRUE(memoria_registrar_job(1));
+    uint32_t dir = memoria_asignar_espacio(1, 192); // 3 páginas: 0, 1, 2
+    CU_ASSERT_EQUAL(dir, 0);
+
+    // Cargar pág 0 -> Marco 0
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 0));
+    // Cargar pág 1 -> Marco 1
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 1));
+
+    t_entrada_pagina* e0 = memoria_obtener_entrada_pagina(1, 0);
+    t_entrada_pagina* e1 = memoria_obtener_entrada_pagina(1, 1);
+    t_entrada_pagina* e2 = memoria_obtener_entrada_pagina(1, 2);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(e2);
+
+    // Marco 0: (U=1, M=0). Marco 1: (U=1, M=1).
+    e0->uso = true;
+    e0->modificado = false;
+    e1->uso = true;
+    e1->modificado = true;
+
+    memoria_deslockear_paginas_job(1);
+    memoria_set_puntero_clock(0);
+
+    // Cargar pág 2:
+    // Vuelta 1 Paso 1: ninguno es (0,0).
+    // Vuelta 1 Paso 2: evalúa M0 con U=1 -> pone U=0; evalúa M1 con U=1 -> pone U=0.
+    // Vuelta 2 Paso 1: M0 tiene (0,0) -> seleccionado como víctima! Puntero avanza a 1.
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 2));
+
+    CU_ASSERT_FALSE(e0->presente && e0->nro_marco == -1);
+    CU_ASSERT_TRUE(e2->presente && e2->nro_marco == 0);
+    CU_ASSERT_EQUAL(memoria_obtener_puntero_clock(), 1);
+
+    // Test de bajada al Offload por modificación de víctima:
+    // Modificar el contenido de la pág 2 en Marco 0
+    void* ptr_m0 = memoria_obtener_puntero_marco(0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(ptr_m0);
+    strcpy((char*)ptr_m0, "DATOS_MODIFICADOS_SWAP");
+    e2->modificado = true;
+    uint32_t slot_e2 = e2->slot_offload;
+
+    memoria_deslockear_paginas_job(1);
+
+    // Con puntero en 1:
+    // Marco 1 tiene e1 con (U=0, M=1).
+    // Marco 0 tiene e2 con (U=1, M=1).
+    // Paso 1 (desde 1): M1 no es (0,0), M0 no es (0,0).
+    // Paso 2 (desde 1): M1 es (0,1) -> MATCH! Victima Marco 1.
+    // Cargar pág 0 reemplaza Marco 1. Puntero avanza a 0.
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 0));
+    CU_ASSERT_TRUE(e0->presente && e0->nro_marco == 1);
+    CU_ASSERT_FALSE(e1->presente);
+    CU_ASSERT_EQUAL(memoria_obtener_puntero_clock(), 0);
+
+    // Ahora Marco 0 tiene e2 (U=1, M=1), Marco 1 tiene e0 (U=1, M=0).
+    // Queremos expulsar Marco 0 (e2 con datos modificados).
+    // Ponemos e2 con (U=0, M=1) y e0 con (U=1, M=1).
+    e2->uso = false;
+    e2->modificado = true;
+    e0->uso = true;
+    e0->modificado = true;
+    memoria_set_puntero_clock(0);
+    memoria_deslockear_paginas_job(1);
+
+    // Cargar pág 1:
+    // Paso 1 (desde 0): M0 es (0,1) -> no. M1 es (1,1) -> no.
+    // Paso 2 (desde 0): M0 es (0,1) -> MATCH! Victima Marco 0 (e2).
+    // Al ser modificado, debe bajarse al Offload en slot_e2.
+    CU_ASSERT_TRUE(memoria_cargar_pagina(1, 1));
+    CU_ASSERT_FALSE(e2->presente);
+    CU_ASSERT_TRUE(e1->presente && e1->nro_marco == 0);
+
+    // Verificar en Offload que se escribió "DATOS_MODIFICADOS_SWAP"
+    char buf_verif[64] = {0};
+    CU_ASSERT_TRUE(offload_leer_pagina(slot_e2, buf_verif));
+    CU_ASSERT_STRING_EQUAL(buf_verif, "DATOS_MODIFICADOS_SWAP");
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
+static void test_placa_socket_obtener_marco_y_cargar_pagina(void) {
+    const char* path_off = "/tmp/test_sock_mmu.dat";
+    unlink(path_off);
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64));
+
+    CU_ASSERT_TRUE(memoria_registrar_job(77));
+    CU_ASSERT_EQUAL(memoria_asignar_espacio(77, 64), 0); // Pág 0
+
+    int sv[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    t_cliente_placa* cliente = malloc(sizeof(t_cliente_placa));
+    cliente->socket = sv[0];
+    cliente->modulo = CORE;
+    strcpy(cliente->nombre, "CORE_MMU_TEST");
+
+    pthread_t hilo_cliente;
+    pthread_create(&hilo_cliente, NULL, atender_cliente, cliente);
+
+    // 1. Core solicita marco de pág 0 -> Debe devolver -1 (Page Fault)
+    enviar_placa_obtener_marco(sv[1], 77, 0);
+
+    int cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_MARCO);
+    t_buffer* buf_marco = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_marco);
+    int32_t marco_res = 999;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_marco(buf_marco->stream, buf_marco->size, &marco_res));
+    CU_ASSERT_EQUAL(marco_res, -1);
+    eliminar_buffer(buf_marco);
+
+    // 2. Planificador solicita carga de pág 0
+    enviar_placa_carga_pagina(sv[1], 77, 0);
+
+    cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_CARGA);
+    t_buffer* buf_carga = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_carga);
+    int32_t status_carga = OPERACION_ERROR;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_carga(buf_carga->stream, buf_carga->size, &status_carga));
+    CU_ASSERT_EQUAL(status_carga, OPERACION_OK);
+    eliminar_buffer(buf_carga);
+
+    // 3. Core vuelve a solicitar marco de pág 0 -> Debe devolver 0
+    enviar_placa_obtener_marco(sv[1], 77, 0);
+
+    cod_op = 0;
+    CU_ASSERT_TRUE(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL) > 0);
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_MARCO);
+    buf_marco = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_marco);
+    marco_res = -1;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_marco(buf_marco->stream, buf_marco->size, &marco_res));
+    CU_ASSERT_EQUAL(marco_res, 0);
+    eliminar_buffer(buf_marco);
+
+    close(sv[1]);
+    pthread_join(hilo_cliente, NULL);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+}
+
 int main(void) {
     placa_logger = log_create("test_placa.log", "TEST_PLACA", 0, LOG_LEVEL_DEBUG);
 
@@ -442,7 +689,11 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_offload_inicializacion_y_escritura_lectura", test_offload_inicializacion_y_escritura_lectura)) ||
         (NULL == CU_add_test(suite, "test_memoria_alloc_exitosa_y_fallo_espacio", test_memoria_alloc_exitosa_y_fallo_espacio)) ||
         (NULL == CU_add_test(suite, "test_memoria_free_liberacion_correcta", test_memoria_free_liberacion_correcta)) ||
-        (NULL == CU_add_test(suite, "test_placa_socket_alloc_y_free", test_placa_socket_alloc_y_free))) {
+        (NULL == CU_add_test(suite, "test_placa_socket_alloc_y_free", test_placa_socket_alloc_y_free)) ||
+        (NULL == CU_add_test(suite, "test_memoria_mmu_obtener_marco_y_page_fault", test_memoria_mmu_obtener_marco_y_page_fault)) ||
+        (NULL == CU_add_test(suite, "test_memoria_reemplazo_lru", test_memoria_reemplazo_lru)) ||
+        (NULL == CU_add_test(suite, "test_memoria_reemplazo_clock_m", test_memoria_reemplazo_clock_m)) ||
+        (NULL == CU_add_test(suite, "test_placa_socket_obtener_marco_y_cargar_pagina", test_placa_socket_obtener_marco_y_cargar_pagina))) {
         CU_cleanup_registry();
         log_destroy(placa_logger);
         return CU_get_error();

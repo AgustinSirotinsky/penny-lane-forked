@@ -54,6 +54,8 @@ typedef struct {
     t_dictionary*    asignaciones_por_jid;    // Diccionario key="<JID>", value=t_list* de t_asignacion*
     pthread_mutex_t  mutex_memoria;           // Exclusión mutua para marcos y memoria física
     pthread_mutex_t  mutex_tablas;            // Exclusión mutua para tablas de páginas y asignaciones
+    char*            algoritmo_reemplazo;     // "LRU" o "CLOCK-M"
+    uint32_t         puntero_clock;           // Puntero circular para CLOCK-M
     bool             inicializada;
 } t_memoria_usuario;
 
@@ -62,10 +64,20 @@ bool memoria_usuario_inicializar(uint32_t tam_memoria, uint32_t tam_pagina);
 void memoria_usuario_destruir(void);
 bool memoria_usuario_esta_inicializada(void);
 
+// --- Configuración y Control de Algoritmos de Reemplazo ---
+void        memoria_usuario_set_algoritmo_reemplazo(const char* algo);
+const char* memoria_usuario_get_algoritmo_reemplazo(void);
+uint32_t    memoria_obtener_puntero_clock(void);
+void        memoria_set_puntero_clock(uint32_t puntero);
+
 // --- Asignación y Liberación Dinámica de Memoria (ALLOC / FREE) ---
 uint32_t memoria_asignar_espacio(uint32_t jid, uint32_t tamanio);
 bool     memoria_liberar_espacio(uint32_t jid, uint32_t dir_logica);
 t_list*  memoria_obtener_asignaciones(uint32_t jid);
+
+// --- Traducción MMU y Paginación bajo Demanda (Page Fault) ---
+int32_t  memoria_obtener_marco_mmu(uint32_t jid, uint32_t nro_pagina);
+bool     memoria_cargar_pagina(uint32_t jid, uint32_t nro_pagina);
 
 // --- Gestión de Jobs y Páginas ---
 bool               memoria_registrar_job(uint32_t jid);

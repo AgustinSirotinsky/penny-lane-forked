@@ -187,6 +187,32 @@ void* atender_cliente(void* arg) {
                 }
                 break;
             }
+            case PLACA_OBTENER_MARCO: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t nro_pagina = 0;
+                    if (deserializar_placa_obtener_marco(buffer->stream, buffer->size, &jid, &nro_pagina)) {
+                        int32_t nro_marco = memoria_obtener_marco_mmu(jid, nro_pagina);
+                        enviar_placa_respuesta_marco(socket_cliente, nro_marco);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_CARGA_PAGINA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t nro_pagina = 0;
+                    if (deserializar_placa_carga_pagina(buffer->stream, buffer->size, &jid, &nro_pagina)) {
+                        bool ok = memoria_cargar_pagina(jid, nro_pagina);
+                        enviar_placa_respuesta_carga(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
             case PLACA_DESLOCKEO_PAGINAS: {
                 t_buffer* buffer = recibir_buffer(socket_cliente);
                 if (buffer != NULL) {
@@ -238,6 +264,7 @@ void placa_inicializar_estructuras(void) {
     const char* path_offload = "/home/utnso/offload.dat";
     uint32_t tam_offload = 65536;
     uint32_t retardo_offload = 100;
+    const char* algoritmo_reemplazo = "CLOCK-M";
 
     if (placa_config != NULL) {
         if (config_has_property(placa_config, "TAM_MEMORIA")) {
@@ -255,9 +282,13 @@ void placa_inicializar_estructuras(void) {
         if (config_has_property(placa_config, "RETARDO_OFFLOAD")) {
             retardo_offload = (uint32_t) config_get_int_value(placa_config, "RETARDO_OFFLOAD");
         }
+        if (config_has_property(placa_config, "ALGORITMO_REEMPLAZO")) {
+            algoritmo_reemplazo = config_get_string_value(placa_config, "ALGORITMO_REEMPLAZO");
+        }
     }
 
     memoria_usuario_inicializar(tam_memoria, tam_pagina);
+    memoria_usuario_set_algoritmo_reemplazo(algoritmo_reemplazo);
     offload_inicializar(path_offload, tam_offload, tam_pagina, retardo_offload);
 }
 
