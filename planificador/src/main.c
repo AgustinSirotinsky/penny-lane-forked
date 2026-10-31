@@ -7,7 +7,6 @@ char* LOG_LEVEL = NULL;
 char* ALGORITMO_PLANIFICACION = NULL;
 int GRADO_MULTIPROGRAMACION = 4;
 double ESTIMACION_INICIAL = 10000.0;
-int RR_QUANTUM = 1500;
 int socket_placa = -1;
 int socket_storage = -1;
 
@@ -117,8 +116,6 @@ int main(int argc, char* argv[]) {
     queue_push(cola_new, pcb_0);
     pthread_mutex_unlock(&mutex_cola_new);
 
-    sem_post(&sem_jobs_en_new);
-
     log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb_0->jid);
 
     // Conexiones salientes hacia Placa y Storage
@@ -126,8 +123,10 @@ int main(int argc, char* argv[]) {
                                      config_get_string_value(planificador_config, "PUERTO_PLACA"),
                                      "PLACA");
     if (socket_placa != -1) {
-        enviar_creacion_job(socket_placa, pcb_0->jid, pcb_0->path_script);
+        planificador_notificar_creacion_job_placa(pcb_0->jid, pcb_0->path_script);
     }
+    sem_post(&sem_jobs_en_new);
+
     socket_storage = conectar_a_modulo(config_get_string_value(planificador_config, "IP_STORAGE"),
                                        config_get_string_value(planificador_config, "PUERTO_STORAGE"),
                                        "STORAGE");

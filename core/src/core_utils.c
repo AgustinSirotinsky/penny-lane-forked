@@ -3,6 +3,7 @@
 // --- Configuración MMU y Estado Global ---
 static uint32_t core_tam_pagina_global = 64;
 static uint32_t core_ultima_pagina_fallida_global = 0;
+static int core_socket_planificador_global = -1;
 
 void core_set_tam_pagina(uint32_t tam) {
     core_tam_pagina_global = (tam > 0) ? tam : 64;
@@ -18,6 +19,143 @@ void core_set_ultima_pagina_fallida(uint32_t pag) {
 
 uint32_t core_get_ultima_pagina_fallida(void) {
     return core_ultima_pagina_fallida_global;
+}
+
+void core_set_socket_planificador(int socket) {
+    core_socket_planificador_global = socket;
+}
+
+static bool core_enviar_syscall_no_bloqueante(t_contexto_ejecucion* contexto,
+                                               t_syscall_tipo tipo,
+                                               uint32_t valor,
+                                               const char* path_script,
+                                               uint32_t* resultado,
+                                               t_log* logger) {
+    if (core_socket_planificador_global < 0 ||
+        (tipo == SYSCALL_TIPO_INIT_JOB && (path_script == NULL || path_script[0] == '\0'))) {
+        log_error(logger, "Parámetros inválidos para syscall no bloqueante");
+        return false;
+    }
+
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_uint32(&buffer, (uint32_t)tipo);
+    buffer_empaquetar_uint32(&buffer, contexto->jid);
+    buffer_empaquetar_uint32(&buffer, valor);
+    buffer_empaquetar_string(&buffer, path_script != NULL ? path_script : "");
+    t_paquete paquete = {
+        .codigo_operacion = SYSCALL_NO_BLOQUEANTE,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, core_socket_planificador_global);
+    free(buffer.stream);
+
+    int cod_op = 0;
+    if (recv(core_socket_planificador_global, &cod_op, sizeof(cod_op), MSG_WAITALL) !=
+            (ssize_t)sizeof(cod_op) ||
+        cod_op != SYSCALL_RESPUESTA) {
+        log_error(logger, "No se recibió una respuesta válida del Planificador para la syscall");
+        return false;
+    }
+
+    t_buffer* respuesta = recibir_buffer(core_socket_planificador_global);
+    int32_t status = OPERACION_ERROR;
+    uint32_t valor_respuesta = 0;
+    uint32_t offset = 0;
+    bool respuesta_ok = respuesta != NULL &&
+        buffer_desempaquetar_int32(respuesta->stream, (uint32_t)respuesta->size, &offset, &status) &&
+        buffer_desempaquetar_uint32(respuesta->stream, (uint32_t)respuesta->size, &offset,
+                                    &valor_respuesta) &&
+        offset == (uint32_t)respuesta->size;
+    eliminar_buffer(respuesta);
+    if (!respuesta_ok || status != OPERACION_OK) {
+        log_error(logger, "El Planificador no pudo completar la syscall (tipo %u)", (uint32_t)tipo);
+        return false;
+    }
+    if (resultado != NULL) *resultado = valor_respuesta;
+    return true;
+}
+
+static bool core_enviar_syscall_bloqueante(t_contexto_ejecucion* contexto,
+                                           t_syscall_tipo tipo,
+                                           const char* nombre,
+                                           uint32_t dir_logica,
+                                           uint32_t tamanio,
+                                           int socket_placa,
+                                           uint32_t tam_pagina,
+                                           uint32_t* pagina_fallida_out,
+                                           t_log* logger) {
+    if (pagina_fallida_out != NULL) *pagina_fallida_out = UINT32_MAX;
+    bool requiere_nombre = tipo == SYSCALL_TIPO_LOAD_BATCH;
+    if (core_socket_planificador_global < 0 || (requiere_nombre && (nombre == NULL || nombre[0] == '\0')) ||
+        tam_pagina == 0 || socket_placa < 0) {
+        log_error(logger, "Parámetros inválidos para syscall bloqueante");
+        return false;
+    }
+
+    uint64_t fin_rango = (uint64_t)dir_logica + tamanio;
+    uint64_t paginas = tamanio == 0
+        ? 0
+        : ((uint64_t)(dir_logica % tam_pagina) + tamanio + tam_pagina - 1) / tam_pagina;
+    if (fin_rango > UINT32_MAX || paginas > UINT32_MAX) {
+        log_error(logger, "Rango inválido para syscall LOAD_BATCH");
+        return false;
+    }
+
+    uint32_t cant_rangos = (uint32_t)paginas;
+    t_rango_direccion_fisica* rangos = cant_rangos > 0
+        ? calloc(cant_rangos, sizeof(t_rango_direccion_fisica))
+        : NULL;
+    if (cant_rangos > 0 && rangos == NULL) {
+        log_error(logger, "No hay memoria para traducir el rango de LOAD_BATCH");
+        return false;
+    }
+
+    uint32_t procesados = 0;
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        uint32_t dl = dir_logica + procesados;
+        uint32_t offset = dl % tam_pagina;
+        uint32_t tramo = tamanio - procesados;
+        uint32_t disponible = tam_pagina - offset;
+        if (tramo > disponible) tramo = disponible;
+
+        t_mmu_traduccion traduccion;
+        uint32_t pagina_fallida = 0;
+        if (!mmu_traducir_direccion(contexto->jid, dl, socket_placa, tam_pagina,
+                                    &traduccion, &pagina_fallida, logger)) {
+            if (pagina_fallida_out != NULL) *pagina_fallida_out = pagina_fallida;
+            free(rangos);
+            mmu_deslockear_paginas(contexto->jid, socket_placa, logger);
+            return false;
+        }
+
+        rangos[i].direccion_fisica = traduccion.dir_fisica;
+        rangos[i].tamanio = tramo;
+        procesados += tramo;
+    }
+
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    t_contexto_ejecucion contexto_syscall = *contexto;
+    contexto_syscall.registros.pc++;
+    buffer_empaquetar_uint32(&buffer, (uint32_t)tipo);
+    buffer_empaquetar_bytes(&buffer, &contexto_syscall, sizeof(contexto_syscall));
+    buffer_empaquetar_string(&buffer, nombre != NULL ? nombre : "");
+    buffer_empaquetar_uint32(&buffer, tamanio);
+    buffer_empaquetar_uint32(&buffer, cant_rangos);
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        buffer_empaquetar_uint32(&buffer, rangos[i].direccion_fisica);
+        buffer_empaquetar_uint32(&buffer, rangos[i].tamanio);
+    }
+    free(rangos);
+
+    t_paquete paquete = {
+        .codigo_operacion = SYSCALL_BLOQUEANTE,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, core_socket_planificador_global);
+    free(buffer.stream);
+
+    if (pagina_fallida_out != NULL) *pagina_fallida_out = 0;
+    return true;
 }
 
 // --- Validación y Logger ---
@@ -265,6 +403,52 @@ t_core_resultado_instruccion core_ejecutar_instruccion_mmu(t_contexto_ejecucion*
         return CORE_RESULT_EXIT;
     }
 
+    if (strcasecmp(instruccion, "INIT_JOB") == 0) {
+        if (cant_tokens < 2 ||
+            !core_enviar_syscall_no_bloqueante(contexto, SYSCALL_TIPO_INIT_JOB, 0,
+                                                cant_tokens >= 2 ? tokens[1] : NULL,
+                                                NULL, logger)) {
+            log_error(logger, "No se pudo completar INIT_JOB");
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "LOAD_BATCH") == 0 ||
+        strcasecmp(instruccion, "LABEL") == 0 ||
+        strcasecmp(instruccion, "REPORT") == 0) {
+        bool es_load = strcasecmp(instruccion, "LOAD_BATCH") == 0;
+        if ((es_load && cant_tokens < 4) || (!es_load && cant_tokens < 3)) {
+            log_error(logger, "Parámetros insuficientes para %s", instruccion);
+            return CORE_RESULT_CONTINUAR;
+        }
+
+        uint32_t dir_logica = 0;
+        uint32_t tamanio = 0;
+        const char* nombre = es_load ? tokens[1] : "";
+        const char* token_dir = es_load ? tokens[2] : tokens[1];
+        const char* token_tam = es_load ? tokens[3] : tokens[2];
+        if (!core_obtener_valor_operando(&contexto->registros, token_dir, &dir_logica) ||
+            !core_obtener_valor_operando(&contexto->registros, token_tam, &tamanio)) {
+            log_error(logger, "Parámetros inválidos para %s", instruccion);
+            return CORE_RESULT_CONTINUAR;
+        }
+
+        t_syscall_tipo tipo = es_load ? SYSCALL_TIPO_LOAD_BATCH
+            : (strcasecmp(instruccion, "LABEL") == 0 ? SYSCALL_TIPO_LABEL : SYSCALL_TIPO_REPORT);
+        uint32_t pagina_fallida = UINT32_MAX;
+        if (core_enviar_syscall_bloqueante(contexto, tipo, nombre, dir_logica, tamanio,
+                                           socket_placa, tam_pagina, &pagina_fallida, logger)) {
+            if (pc_modificado != NULL) *pc_modificado = true;
+            return CORE_RESULT_SYSCALL_BLOCKED;
+        }
+        if (pagina_fallida != UINT32_MAX) {
+            if (pagina_fallida_out != NULL) *pagina_fallida_out = pagina_fallida;
+            core_set_ultima_pagina_fallida(pagina_fallida);
+            return CORE_RESULT_PAGE_FAULT;
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
     // --- 2. Instrucciones de Memoria Básica (READ / WRITE / MOV_IN / MOV_OUT / COPY) ---
 
     if (strcasecmp(instruccion, "READ") == 0 || strcasecmp(instruccion, "MOV_IN") == 0) {
@@ -468,45 +652,25 @@ t_core_resultado_instruccion core_ejecutar_instruccion_mmu(t_contexto_ejecucion*
     // --- 4. Asignación y Liberación Dinámica (ALLOC / FREE) ---
 
     if (strcasecmp(instruccion, "ALLOC") == 0) {
-        if (cant_tokens >= 3) {
-            uint32_t tamanio = 0;
-            if (core_obtener_valor_operando(&contexto->registros, tokens[2], &tamanio)) {
-                if (socket_placa != -1) {
-                    enviar_placa_asignar_espacio(socket_placa, contexto->jid, tamanio);
-                    int cod_op = 0;
-                    if (recv(socket_placa, &cod_op, sizeof(int), MSG_WAITALL) > 0 && cod_op == PLACA_RESPUESTA_ASIGNAR) {
-                        t_buffer* buf = recibir_buffer(socket_placa);
-                        if (buf != NULL) {
-                            uint32_t dir_logica = 0;
-                            if (deserializar_placa_respuesta_asignar(buf->stream, buf->size, &dir_logica)) {
-                                core_escribir_registro(&contexto->registros, tokens[1], dir_logica);
-                            }
-                            eliminar_buffer(buf);
-                        }
-                    }
-                }
-            }
+        uint32_t tamanio = 0;
+        uint32_t dir_logica = 0;
+        if (cant_tokens < 3 ||
+            !core_obtener_valor_operando(&contexto->registros, tokens[2], &tamanio) ||
+            !core_enviar_syscall_no_bloqueante(contexto, SYSCALL_TIPO_ALLOC, tamanio, NULL,
+                                                &dir_logica, logger) ||
+            !core_escribir_registro(&contexto->registros, tokens[1], dir_logica)) {
+            log_error(logger, "No se pudo completar ALLOC");
         }
         return CORE_RESULT_CONTINUAR;
     }
 
     if (strcasecmp(instruccion, "FREE") == 0) {
-        if (cant_tokens >= 2) {
-            uint32_t dir_logica = 0;
-            if (core_obtener_valor_operando(&contexto->registros, tokens[1], &dir_logica)) {
-                if (socket_placa != -1) {
-                    enviar_placa_liberar_espacio(socket_placa, contexto->jid, dir_logica);
-                    int cod_op = 0;
-                    if (recv(socket_placa, &cod_op, sizeof(int), MSG_WAITALL) > 0 && cod_op == PLACA_RESPUESTA_LIBERAR) {
-                        t_buffer* buf = recibir_buffer(socket_placa);
-                        if (buf != NULL) {
-                            int32_t status = OPERACION_ERROR;
-                            deserializar_placa_respuesta_liberar(buf->stream, buf->size, &status);
-                            eliminar_buffer(buf);
-                        }
-                    }
-                }
-            }
+        uint32_t dir_logica = 0;
+        if (cant_tokens < 2 ||
+            !core_obtener_valor_operando(&contexto->registros, tokens[1], &dir_logica) ||
+            !core_enviar_syscall_no_bloqueante(contexto, SYSCALL_TIPO_FREE, dir_logica, NULL,
+                                                NULL, logger)) {
+            log_error(logger, "No se pudo completar FREE");
         }
         return CORE_RESULT_CONTINUAR;
     }
@@ -607,6 +771,11 @@ t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto
             motivo = MOTIVO_PAGE_FAULT;
             mmu_deslockear_paginas(contexto->jid, socket_placa, logger);
             // IMPORTANTE: Se interrumpe el ciclo SIN incrementar PC
+            break;
+        }
+
+        if (resultado == CORE_RESULT_SYSCALL_BLOCKED) {
+            motivo = MOTIVO_SYSCALL;
             break;
         }
 

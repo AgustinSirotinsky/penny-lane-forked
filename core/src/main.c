@@ -33,6 +33,7 @@ int main(int argc, char* argv[]) {
         log_destroy(logger);
         return EXIT_FAILURE;
     }
+    core_set_socket_planificador(socket_planificador);
 
     int socket_placa = conectar_a_placa(config, logger);
 
@@ -69,9 +70,8 @@ int main(int argc, char* argv[]) {
 
                 if (motivo == MOTIVO_PAGE_FAULT) {
                     uint32_t pag_fallida = core_get_ultima_pagina_fallida();
-                    log_info(logger, "## JID: %u - Desalojo por Page Fault en página %u", contexto->jid, pag_fallida);
                     enviar_desalojo_job_con_parametro(socket_planificador, contexto, motivo, pag_fallida);
-                } else {
+                } else if (motivo != MOTIVO_SYSCALL) {
                     enviar_desalojo_job(socket_planificador, contexto, motivo);
                 }
                 contexto_destroy(contexto);
