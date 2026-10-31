@@ -58,7 +58,12 @@ typedef enum {
     // Storage <-> Planificador
     STORAGE_GUARDAR_CHECKPOINT,
     STORAGE_CARGAR_CHECKPOINT,
-    STORAGE_ELIMINAR_CHECKPOINT
+    STORAGE_ELIMINAR_CHECKPOINT,
+
+    // Syscalls bloqueantes Core -> Planificador
+    SYSCALL_BLOQUEANTE,
+    SYSCALL_NO_BLOQUEANTE,
+    SYSCALL_RESPUESTA
 } op_code;
 
 // Estructura utilitaria para rangos de direcciones físicas traducidas
@@ -66,6 +71,15 @@ typedef struct __attribute__((packed)) {
     uint32_t direccion_fisica;
     uint32_t tamanio;
 } t_rango_direccion_fisica;
+
+typedef enum {
+    SYSCALL_TIPO_LOAD_BATCH = 1,
+    SYSCALL_TIPO_LABEL,
+    SYSCALL_TIPO_REPORT,
+    SYSCALL_TIPO_INIT_JOB,
+    SYSCALL_TIPO_ALLOC,
+    SYSCALL_TIPO_FREE
+} t_syscall_tipo;
 
 // Identificador del módulo que se conecta (se envía en el handshake).
 typedef enum {

@@ -16,6 +16,7 @@ void     core_set_tam_pagina(uint32_t tam);
 uint32_t core_get_tam_pagina(void);
 void     core_set_ultima_pagina_fallida(uint32_t pag);
 uint32_t core_get_ultima_pagina_fallida(void);
+void     core_set_socket_planificador(int socket);
 
 // --- Validación y Logger ---
 bool es_numero_valido(const char* str);
@@ -36,7 +37,8 @@ typedef enum {
     CORE_RESULT_CONTINUAR,
     CORE_RESULT_EXIT,
     CORE_RESULT_PAGE_FAULT,
-    CORE_RESULT_ERROR
+    CORE_RESULT_ERROR,
+    CORE_RESULT_SYSCALL_BLOCKED
 } t_core_resultado_instruccion;
 
 t_core_resultado_instruccion core_ejecutar_instruccion(t_contexto_ejecucion* contexto,

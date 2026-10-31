@@ -116,8 +116,6 @@ int main(int argc, char* argv[]) {
     queue_push(cola_new, pcb_0);
     pthread_mutex_unlock(&mutex_cola_new);
 
-    sem_post(&sem_jobs_en_new);
-
     log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb_0->jid);
 
     // Conexiones salientes hacia Placa y Storage
@@ -127,6 +125,8 @@ int main(int argc, char* argv[]) {
     if (socket_placa != -1) {
         planificador_notificar_creacion_job_placa(pcb_0->jid, pcb_0->path_script);
     }
+    sem_post(&sem_jobs_en_new);
+
     socket_storage = conectar_a_modulo(config_get_string_value(planificador_config, "IP_STORAGE"),
                                        config_get_string_value(planificador_config, "PUERTO_STORAGE"),
                                        "STORAGE");
