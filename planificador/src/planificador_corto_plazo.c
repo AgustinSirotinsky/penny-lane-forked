@@ -9,6 +9,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+int RR_QUANTUM = 1500;
+
 pthread_t       hilo_planificador_corto_plazo;
 t_queue*        cores_libres = NULL;
 pthread_mutex_t mutex_cores_libres;
@@ -17,6 +19,92 @@ sem_t           sem_cores_disponibles;
 static volatile bool corto_plazo_activo = false;
 static int           proximo_core_id = 1;
 static pthread_mutex_t mutex_core_id = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mutex_socket_placa = PTHREAD_MUTEX_INITIALIZER;
+
+static bool cargar_pagina_en_placa(uint32_t jid, uint32_t nro_pagina) {
+    if (socket_placa < 0) {
+        log_error(planificador_logger, "No se puede cargar página: Placa no está conectada");
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_placa_carga_pagina(socket_placa, jid, nro_pagina);
+
+    int cod_op = 0;
+    bool cargada = false;
+    if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op)) {
+        log_error(planificador_logger, "Error al recibir respuesta de Placa al cargar JID %u página %u",
+                  jid, nro_pagina);
+    } else if (cod_op != PLACA_RESPUESTA_CARGA) {
+        log_error(planificador_logger, "Respuesta inesperada de Placa al cargar página: %d", cod_op);
+    } else {
+        t_buffer* buffer = recibir_buffer(socket_placa);
+        if (buffer == NULL) {
+            log_error(planificador_logger, "Respuesta vacía de Placa al cargar JID %u página %u",
+                      jid, nro_pagina);
+        } else {
+            int32_t status = OPERACION_ERROR;
+            if (deserializar_placa_respuesta_carga(buffer->stream, (uint32_t)buffer->size, &status) &&
+                status == OPERACION_OK) {
+                cargada = true;
+            } else {
+                log_error(planificador_logger, "Placa no pudo cargar JID %u página %u",
+                          jid, nro_pagina);
+            }
+            eliminar_buffer(buffer);
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return cargada;
+}
+
+static bool deslockear_paginas_en_placa(uint32_t jid) {
+    if (socket_placa < 0) {
+        log_error(planificador_logger, "No se pueden deslockear páginas del Job %u: Placa no está conectada", jid);
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_placa_deslockeo_paginas(socket_placa, jid);
+
+    int cod_op = 0;
+    bool deslockeadas = false;
+    if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op)) {
+        log_error(planificador_logger, "Error al recibir respuesta de Placa al deslockear JID %u", jid);
+    } else if (cod_op != PLACA_RESPUESTA_DESLOCKEO) {
+        log_error(planificador_logger, "Respuesta inesperada de Placa al deslockear páginas: %d", cod_op);
+    } else {
+        t_buffer* buffer = recibir_buffer(socket_placa);
+        if (buffer == NULL) {
+            log_error(planificador_logger, "Respuesta vacía de Placa al deslockear JID %u", jid);
+        } else {
+            int32_t status = OPERACION_ERROR;
+            if (deserializar_placa_respuesta_deslockeo(buffer->stream, (uint32_t)buffer->size, &status) &&
+                status == OPERACION_OK) {
+                deslockeadas = true;
+            } else {
+                log_error(planificador_logger, "Placa no pudo deslockear las páginas del Job %u", jid);
+            }
+            eliminar_buffer(buffer);
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return deslockeadas;
+}
+
+bool planificador_notificar_creacion_job_placa(uint32_t jid, const char* path_script) {
+    if (socket_placa < 0) {
+        log_warning(planificador_logger, "No se notificó a Placa la creación del Job %u: Placa no conectada", jid);
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_creacion_job(socket_placa, jid, path_script);
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return true;
+}
 
 static inline int64_t obtener_timestamp_actual_ms(void) {
     struct timeval tv;
@@ -283,11 +371,18 @@ void* rutina_atencion_core(void* arg) {
         if (recv(core->socket, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
             log_warning(planificador_logger, "Core desconectado durante la ejecución del Job %u", pcb->jid);
 
+            if (timer_activo) {
+                pthread_cancel(hilo_timer);
+                pthread_join(hilo_timer, NULL);
+                timer_activo = false;
+            }
+
             // Devolver Job a READY ante desconexión inesperada del Core
             pthread_mutex_lock(&mutex_cola_exec);
             list_remove_element(cola_exec->elements, pcb);
             pthread_mutex_unlock(&mutex_cola_exec);
 
+            deslockear_paginas_en_placa(pcb->jid);
             pcb->estado = ESTADO_READY;
             pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
 
@@ -295,6 +390,7 @@ void* rutina_atencion_core(void* arg) {
             queue_push(cola_ready, pcb);
             pthread_mutex_unlock(&mutex_cola_ready);
 
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
             sem_post(&sem_jobs_en_ready);
 
             close(core->socket);
@@ -323,13 +419,29 @@ void* rutina_atencion_core(void* arg) {
                 log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
                 break;
             }
+            if (buffer->size < (int)(sizeof(t_contexto_ejecucion) + sizeof(uint32_t))) {
+                log_error(planificador_logger, "Buffer de desalojo incompleto para Job %u", pcb->jid);
+                eliminar_buffer(buffer);
+                break;
+            }
             t_motivo_desalojo motivo = MOTIVO_EXIT;
             t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
+            uint32_t parametro = 0;
+            bool parametro_valido = motivo != MOTIVO_PAGE_FAULT ||
+                deserializar_desalojo_parametro(buffer->stream, (uint32_t)buffer->size, &parametro);
             eliminar_buffer(buffer);
 
             if (ctx_actualizado != NULL) {
                 pcb_actualizar_contexto(pcb, ctx_actualizado);
                 contexto_destroy(ctx_actualizado);
+            } else {
+                log_error(planificador_logger, "No se pudo actualizar el contexto del Job %u", pcb->jid);
+                break;
+            }
+
+            if (!parametro_valido) {
+                log_error(planificador_logger, "Page Fault de Job %u sin número de página válido", pcb->jid);
+                break;
             }
 
             int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
@@ -393,8 +505,42 @@ void* rutina_atencion_core(void* arg) {
                 sem_post(&sem_jobs_en_ready);
 
                 planificador_liberar_core(core);
+            } else if (motivo == MOTIVO_PAGE_FAULT) {
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pthread_mutex_lock(&mutex_cola_blocked);
+                pcb->estado = ESTADO_BLOCKED;
+                queue_push(cola_blocked, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+                pcb->cant_page_faults++;
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCKED", pcb->jid);
+                log_info(planificador_logger, "## (%u) Page Fault - Página: %u", pcb->jid, parametro);
+                planificador_liberar_core(core);
+
+                if (cargar_pagina_en_placa(pcb->jid, parametro)) {
+                    pthread_mutex_lock(&mutex_cola_blocked);
+                    list_remove_element(cola_blocked->elements, pcb);
+                    pthread_mutex_unlock(&mutex_cola_blocked);
+
+                    pcb->estado = ESTADO_READY;
+                    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+                    pthread_mutex_lock(&mutex_cola_ready);
+                    queue_push(cola_ready, pcb);
+                    pthread_mutex_unlock(&mutex_cola_ready);
+
+                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+                    sem_post(&sem_jobs_en_ready);
+                } else {
+                    log_error(planificador_logger,
+                              "Job %u permanece en BLOCKED porque falló la carga de página %u",
+                              pcb->jid, parametro);
+                }
             } else {
-                log_debug(planificador_logger, "Job %u desalojado con motivo %d", pcb->jid, motivo);
+                log_error(planificador_logger, "Motivo de desalojo no implementado para Job %u: %d",
+                          pcb->jid, motivo);
                 planificador_liberar_core(core);
             }
             break;
