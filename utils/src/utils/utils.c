@@ -851,3 +851,98 @@ bool deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_
     return leer_campo_uint32(stream, size, &offset, jid);
 }
 
+void enviar_syscall_bloqueante(int socket_planificador,
+                               t_syscall_tipo tipo,
+                               const t_contexto_ejecucion* contexto,
+                               const char* nombre,
+                               uint32_t tamanio,
+                               const t_rango_direccion_fisica* rangos,
+                               uint32_t cant_rangos) {
+    if (socket_planificador < 0 || contexto == NULL) {
+        return;
+    }
+
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_uint32(&buffer, (uint32_t)tipo);
+    buffer_empaquetar_bytes(&buffer, contexto, sizeof(t_contexto_ejecucion));
+    buffer_empaquetar_string(&buffer, nombre != NULL ? nombre : "");
+    buffer_empaquetar_uint32(&buffer, tamanio);
+    buffer_empaquetar_uint32(&buffer, cant_rangos);
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        buffer_empaquetar_uint32(&buffer, rangos != NULL ? rangos[i].direccion_fisica : 0);
+        buffer_empaquetar_uint32(&buffer, rangos != NULL ? rangos[i].tamanio : 0);
+    }
+
+    t_paquete paquete = {
+        .codigo_operacion = SYSCALL_BLOQUEANTE,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, socket_planificador);
+    free(buffer.stream);
+}
+
+bool deserializar_syscall_bloqueante(const void* stream,
+                                     uint32_t size,
+                                     t_syscall_tipo* tipo_out,
+                                     t_contexto_ejecucion* contexto_out,
+                                     char** nombre_out,
+                                     uint32_t* tamanio_out,
+                                     t_rango_direccion_fisica** rangos_out,
+                                     uint32_t* cant_rangos_out) {
+    if (stream == NULL || tipo_out == NULL || contexto_out == NULL ||
+        nombre_out == NULL || tamanio_out == NULL || rangos_out == NULL || cant_rangos_out == NULL) {
+        return false;
+    }
+
+    *nombre_out = NULL;
+    *rangos_out = NULL;
+    *cant_rangos_out = 0;
+
+    uint32_t offset = 0;
+    uint32_t tipo_u32 = 0;
+    if (!buffer_desempaquetar_uint32(stream, size, &offset, &tipo_u32) ||
+        !buffer_desempaquetar_bytes(stream, size, &offset, contexto_out, sizeof(t_contexto_ejecucion))) {
+        return false;
+    }
+    *tipo_out = (t_syscall_tipo)tipo_u32;
+
+    char* nombre = NULL;
+    uint32_t tamanio = 0;
+    uint32_t cant_rangos = 0;
+    if (!buffer_desempaquetar_string(stream, size, &offset, &nombre) ||
+        !buffer_desempaquetar_uint32(stream, size, &offset, &tamanio) ||
+        !buffer_desempaquetar_uint32(stream, size, &offset, &cant_rangos) ||
+        cant_rangos > (size - offset) / (2 * sizeof(uint32_t)) ||
+        offset + cant_rangos * 2 * sizeof(uint32_t) != size) {
+        free(nombre);
+        return false;
+    }
+
+    t_rango_direccion_fisica* rangos = NULL;
+    if (cant_rangos > 0) {
+        rangos = calloc(cant_rangos, sizeof(t_rango_direccion_fisica));
+        if (rangos == NULL) {
+            free(nombre);
+            return false;
+        }
+        for (uint32_t i = 0; i < cant_rangos; i++) {
+            uint32_t df = 0;
+            uint32_t tam = 0;
+            if (!buffer_desempaquetar_uint32(stream, size, &offset, &df) ||
+                !buffer_desempaquetar_uint32(stream, size, &offset, &tam)) {
+                free(nombre);
+                free(rangos);
+                return false;
+            }
+            rangos[i].direccion_fisica = df;
+            rangos[i].tamanio = tam;
+        }
+    }
+
+    *nombre_out = nombre;
+    *tamanio_out = tamanio;
+    *rangos_out = rangos;
+    *cant_rangos_out = cant_rangos;
+    return true;
+}
+
