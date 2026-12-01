@@ -598,6 +598,283 @@ static void test_mmu_instruccion_forward_training(void) {
     close(sv[0]);
 }
 
+// --- Tests para SSO-32 (Syscalls SAVE_CHECKPOINT, LOAD_CHECKPOINT y DELETE_CHECKPOINT) ---
+
+static void* mock_placa_checkpoints_server(void* arg) {
+    t_mock_placa_args* args = (t_mock_placa_args*)arg;
+    int sock = args->socket;
+
+    while (1) {
+        int cod_op = 0;
+        if (recv(sock, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            break;
+        }
+
+        if (cod_op == FETCH_INSTRUCCION) {
+            t_buffer* buf = recibir_buffer(sock);
+            if (buf == NULL) break;
+            uint32_t jid = 0, pc = 0;
+            deserializar_fetch_instruccion(buf->stream, buf->size, &jid, &pc);
+            eliminar_buffer(buf);
+
+            const char* respuesta = "EXIT";
+            if ((int)pc < args->lineas) {
+                respuesta = args->script[pc];
+            }
+            enviar_respuesta_instruccion(sock, respuesta);
+            continue;
+        }
+
+        if (cod_op == PLACA_OBTENER_MARCO) {
+            t_buffer* buf = recibir_buffer(sock);
+            if (buf == NULL) break;
+            uint32_t jid = 0, nro_pag = 0;
+            deserializar_placa_obtener_marco(buf->stream, buf->size, &jid, &nro_pag);
+            eliminar_buffer(buf);
+
+            int32_t marco = (nro_pag == 0) ? 10 : ((nro_pag == 1) ? 20 : (int32_t)nro_pag);
+            enviar_placa_respuesta_marco(sock, marco);
+            continue;
+        }
+
+        if (cod_op == PLACA_DESLOCKEO_PAGINAS) {
+            t_buffer* buf = recibir_buffer(sock);
+            if (buf != NULL) eliminar_buffer(buf);
+            enviar_placa_respuesta_deslockeo(sock, OPERACION_OK);
+            continue;
+        }
+    }
+    return NULL;
+}
+
+static void test_syscall_save_checkpoint_y_desalojo(void) {
+    int sv_placa[2];
+    int sv_planif[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_placa), 0);
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_planif), 0);
+
+    const char* script[] = {
+        "SET P0 60",                        // PC 0
+        "SET BX 10",                        // PC 1
+        "SAVE_CHECKPOINT modelo7 P0 BX",    // PC 2 -> Bloquea y corta ciclo; PC pasa a 3
+        "SET AX 999",                       // PC 3 -> NO debe ejecutarse en esta ráfaga
+        "EXIT"
+    };
+
+    t_mock_placa_args args = {
+        .socket = sv_placa[0],
+        .script = script,
+        .lineas = sizeof(script) / sizeof(script[0])
+    };
+
+    pthread_t th_placa;
+    pthread_create(&th_placa, NULL, mock_placa_checkpoints_server, &args);
+
+    core_set_tam_pagina(64);
+
+    t_contexto_ejecucion ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.jid = 50;
+    ctx.registros.pc = 0;
+
+    t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(&ctx, sv_planif[1], sv_placa[1], test_logger);
+
+    close(sv_placa[1]);
+    pthread_join(th_placa, NULL);
+    close(sv_placa[0]);
+
+    // 1. Verificar corte inmediato del ciclo con motivo SYSCALL e incremento efectivo del PC (2 -> 3)
+    CU_ASSERT_EQUAL(motivo, MOTIVO_SYSCALL);
+    CU_ASSERT_EQUAL(ctx.registros.pc, 3);
+    CU_ASSERT_EQUAL(ctx.registros.p0, 60);
+    CU_ASSERT_EQUAL(ctx.registros.bx, 10);
+    CU_ASSERT_EQUAL(ctx.registros.ax, 0); // Verifica que SET AX 999 (PC 3) no se ejecutó
+
+    // 2. Verificar paquete SYSCALL_BLOQUEANTE recibido por el Planificador
+    int cod_op = 0;
+    CU_ASSERT_EQUAL(recv(sv_planif[0], &cod_op, sizeof(int), MSG_WAITALL), (ssize_t)sizeof(int));
+    CU_ASSERT_EQUAL(cod_op, SYSCALL_BLOQUEANTE);
+
+    t_buffer* buf = recibir_buffer(sv_planif[0]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+
+    t_syscall_tipo tipo_rec = 0;
+    t_contexto_ejecucion ctx_rec;
+    char* nombre_rec = NULL;
+    uint32_t tam_rec = 0;
+    t_rango_direccion_fisica* rangos_rec = NULL;
+    uint32_t cant_rangos_rec = 0;
+
+    bool ok = deserializar_syscall_bloqueante(buf->stream, (uint32_t)buf->size,
+                                              &tipo_rec, &ctx_rec, &nombre_rec,
+                                              &tam_rec, &rangos_rec, &cant_rangos_rec);
+    eliminar_buffer(buf);
+
+    CU_ASSERT_TRUE_FATAL(ok);
+    CU_ASSERT_EQUAL(tipo_rec, SYSCALL_TIPO_SAVE_CHECKPOINT);
+    CU_ASSERT_EQUAL(ctx_rec.jid, 50);
+    CU_ASSERT_EQUAL(ctx_rec.registros.pc, 3);
+    CU_ASSERT_STRING_EQUAL(nombre_rec, "modelo7");
+    CU_ASSERT_EQUAL(tam_rec, 10);
+    CU_ASSERT_EQUAL(cant_rangos_rec, 2);
+    CU_ASSERT_EQUAL(rangos_rec[0].direccion_fisica, 700);  // Marco 10 * 64 + 60
+    CU_ASSERT_EQUAL(rangos_rec[0].tamanio, 4);
+    CU_ASSERT_EQUAL(rangos_rec[1].direccion_fisica, 1280); // Marco 20 * 64 + 0
+    CU_ASSERT_EQUAL(rangos_rec[1].tamanio, 6);
+
+    free(nombre_rec);
+    free(rangos_rec);
+    close(sv_planif[0]);
+    close(sv_planif[1]);
+}
+
+static void test_syscall_load_checkpoint_y_desalojo(void) {
+    int sv_placa[2];
+    int sv_planif[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_placa), 0);
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_planif), 0);
+
+    const char* script[] = {
+        "NOOP",                             // PC 0
+        "LOAD_CHECKPOINT modelo7 P0 BX",    // PC 1 -> Bloquea y corta ciclo; PC pasa a 2
+        "SET CX 777",                       // PC 2 -> NO debe ejecutarse
+        "EXIT"
+    };
+
+    t_mock_placa_args args = {
+        .socket = sv_placa[0],
+        .script = script,
+        .lineas = sizeof(script) / sizeof(script[0])
+    };
+
+    pthread_t th_placa;
+    pthread_create(&th_placa, NULL, mock_placa_checkpoints_server, &args);
+
+    core_set_tam_pagina(64);
+
+    t_contexto_ejecucion ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.jid = 51;
+    ctx.registros.pc = 1;
+    ctx.registros.p0 = 128; // Página 2 -> Marco 2 -> DF 128
+    ctx.registros.bx = 64;
+
+    t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(&ctx, sv_planif[1], sv_placa[1], test_logger);
+
+    close(sv_placa[1]);
+    pthread_join(th_placa, NULL);
+    close(sv_placa[0]);
+
+    CU_ASSERT_EQUAL(motivo, MOTIVO_SYSCALL);
+    CU_ASSERT_EQUAL(ctx.registros.pc, 2);
+    CU_ASSERT_EQUAL(ctx.registros.cx, 0);
+
+    int cod_op = 0;
+    CU_ASSERT_EQUAL(recv(sv_planif[0], &cod_op, sizeof(int), MSG_WAITALL), (ssize_t)sizeof(int));
+    CU_ASSERT_EQUAL(cod_op, SYSCALL_BLOQUEANTE);
+
+    t_buffer* buf = recibir_buffer(sv_planif[0]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+
+    t_syscall_tipo tipo_rec = 0;
+    t_contexto_ejecucion ctx_rec;
+    char* nombre_rec = NULL;
+    uint32_t tam_rec = 0;
+    t_rango_direccion_fisica* rangos_rec = NULL;
+    uint32_t cant_rangos_rec = 0;
+
+    bool ok = deserializar_syscall_bloqueante(buf->stream, (uint32_t)buf->size,
+                                              &tipo_rec, &ctx_rec, &nombre_rec,
+                                              &tam_rec, &rangos_rec, &cant_rangos_rec);
+    eliminar_buffer(buf);
+
+    CU_ASSERT_TRUE_FATAL(ok);
+    CU_ASSERT_EQUAL(tipo_rec, SYSCALL_TIPO_LOAD_CHECKPOINT);
+    CU_ASSERT_EQUAL(ctx_rec.jid, 51);
+    CU_ASSERT_EQUAL(ctx_rec.registros.pc, 2);
+    CU_ASSERT_STRING_EQUAL(nombre_rec, "modelo7");
+    CU_ASSERT_EQUAL(tam_rec, 64);
+    CU_ASSERT_EQUAL(cant_rangos_rec, 1);
+    CU_ASSERT_EQUAL(rangos_rec[0].direccion_fisica, 128);
+    CU_ASSERT_EQUAL(rangos_rec[0].tamanio, 64);
+
+    free(nombre_rec);
+    free(rangos_rec);
+    close(sv_planif[0]);
+    close(sv_planif[1]);
+}
+
+static void test_syscall_delete_checkpoint_y_desalojo(void) {
+    int sv_placa[2];
+    int sv_planif[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_placa), 0);
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_planif), 0);
+
+    const char* script[] = {
+        "NOOP",                         // PC 0
+        "NOOP",                         // PC 1
+        "DELETE_CHECKPOINT modelo7",    // PC 2 -> Bloquea y corta ciclo; PC pasa a 3
+        "SET DX 555",                   // PC 3 -> NO debe ejecutarse
+        "EXIT"
+    };
+
+    t_mock_placa_args args = {
+        .socket = sv_placa[0],
+        .script = script,
+        .lineas = sizeof(script) / sizeof(script[0])
+    };
+
+    pthread_t th_placa;
+    pthread_create(&th_placa, NULL, mock_placa_checkpoints_server, &args);
+
+    t_contexto_ejecucion ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.jid = 52;
+    ctx.registros.pc = 2;
+
+    t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(&ctx, sv_planif[1], sv_placa[1], test_logger);
+
+    close(sv_placa[1]);
+    pthread_join(th_placa, NULL);
+    close(sv_placa[0]);
+
+    CU_ASSERT_EQUAL(motivo, MOTIVO_SYSCALL);
+    CU_ASSERT_EQUAL(ctx.registros.pc, 3);
+    CU_ASSERT_EQUAL(ctx.registros.dx, 0);
+
+    int cod_op = 0;
+    CU_ASSERT_EQUAL(recv(sv_planif[0], &cod_op, sizeof(int), MSG_WAITALL), (ssize_t)sizeof(int));
+    CU_ASSERT_EQUAL(cod_op, SYSCALL_BLOQUEANTE);
+
+    t_buffer* buf = recibir_buffer(sv_planif[0]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+
+    t_syscall_tipo tipo_rec = 0;
+    t_contexto_ejecucion ctx_rec;
+    char* nombre_rec = NULL;
+    uint32_t tam_rec = 999;
+    t_rango_direccion_fisica* rangos_rec = NULL;
+    uint32_t cant_rangos_rec = 999;
+
+    bool ok = deserializar_syscall_bloqueante(buf->stream, (uint32_t)buf->size,
+                                              &tipo_rec, &ctx_rec, &nombre_rec,
+                                              &tam_rec, &rangos_rec, &cant_rangos_rec);
+    eliminar_buffer(buf);
+
+    CU_ASSERT_TRUE_FATAL(ok);
+    CU_ASSERT_EQUAL(tipo_rec, SYSCALL_TIPO_DELETE_CHECKPOINT);
+    CU_ASSERT_EQUAL(ctx_rec.jid, 52);
+    CU_ASSERT_EQUAL(ctx_rec.registros.pc, 3);
+    CU_ASSERT_STRING_EQUAL(nombre_rec, "modelo7");
+    CU_ASSERT_EQUAL(tam_rec, 0);
+    CU_ASSERT_EQUAL(cant_rangos_rec, 0);
+    CU_ASSERT_PTR_NULL(rangos_rec);
+
+    free(nombre_rec);
+    close(sv_planif[0]);
+    close(sv_planif[1]);
+}
+
 int main(void) {
     test_logger = log_create("test_core.log", "TEST_CORE", 0, LOG_LEVEL_DEBUG);
 
@@ -620,7 +897,10 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_mmu_traduccion_y_offset", test_mmu_traduccion_y_offset)) ||
         (NULL == CU_add_test(suite, "test_mmu_acceso_particionado_dos_paginas", test_mmu_acceso_particionado_dos_paginas)) ||
         (NULL == CU_add_test(suite, "test_mmu_page_fault_y_preservacion_pc", test_mmu_page_fault_y_preservacion_pc)) ||
-        (NULL == CU_add_test(suite, "test_mmu_instruccion_forward_training", test_mmu_instruccion_forward_training))) {
+        (NULL == CU_add_test(suite, "test_mmu_instruccion_forward_training", test_mmu_instruccion_forward_training)) ||
+        (NULL == CU_add_test(suite, "test_syscall_save_checkpoint_y_desalojo", test_syscall_save_checkpoint_y_desalojo)) ||
+        (NULL == CU_add_test(suite, "test_syscall_load_checkpoint_y_desalojo", test_syscall_load_checkpoint_y_desalojo)) ||
+        (NULL == CU_add_test(suite, "test_syscall_delete_checkpoint_y_desalojo", test_syscall_delete_checkpoint_y_desalojo))) {
         CU_cleanup_registry();
         log_destroy(test_logger);
         return CU_get_error();

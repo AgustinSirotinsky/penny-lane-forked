@@ -81,7 +81,10 @@ typedef enum {
     SYSCALL_TIPO_REPORT,
     SYSCALL_TIPO_INIT_JOB,
     SYSCALL_TIPO_ALLOC,
-    SYSCALL_TIPO_FREE
+    SYSCALL_TIPO_FREE,
+    SYSCALL_TIPO_SAVE_CHECKPOINT,
+    SYSCALL_TIPO_LOAD_CHECKPOINT,
+    SYSCALL_TIPO_DELETE_CHECKPOINT
 } t_syscall_tipo;
 
 // Identificador del módulo que se conecta (se envía en el handshake).
@@ -204,5 +207,22 @@ bool    deserializar_storage_respuesta_guardar(const void* stream, uint32_t size
 
 void    enviar_placa_finalizar_job(int socket, uint32_t jid);
 bool    deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid);
+
+// --- Protocolo Syscalls Bloqueantes Core <-> Planificador ---
+void    enviar_syscall_bloqueante(int socket_planificador,
+                                  t_syscall_tipo tipo,
+                                  const t_contexto_ejecucion* contexto,
+                                  const char* nombre,
+                                  uint32_t tamanio,
+                                  const t_rango_direccion_fisica* rangos,
+                                  uint32_t cant_rangos);
+bool    deserializar_syscall_bloqueante(const void* stream,
+                                        uint32_t size,
+                                        t_syscall_tipo* tipo_out,
+                                        t_contexto_ejecucion* contexto_out,
+                                        char** nombre_out,
+                                        uint32_t* tamanio_out,
+                                        t_rango_direccion_fisica** rangos_out,
+                                        uint32_t* cant_rangos_out);
 
 #endif
