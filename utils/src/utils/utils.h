@@ -63,7 +63,10 @@ typedef enum {
     // Syscalls bloqueantes Core -> Planificador
     SYSCALL_BLOQUEANTE,
     SYSCALL_NO_BLOQUEANTE,
-    SYSCALL_RESPUESTA
+    SYSCALL_RESPUESTA,
+
+    // Respuestas Storage -> Planificador
+    STORAGE_RESPUESTA_GUARDAR
 } op_code;
 
 // Estructura utilitaria para rangos de direcciones físicas traducidas
@@ -195,6 +198,12 @@ void    enviar_placa_deslockeo_paginas(int socket, uint32_t jid);
 bool    deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uint32_t* jid);
 void    enviar_placa_respuesta_deslockeo(int socket, int32_t status);
 bool    deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status);
+
+// --- Protocolo Storage ---
+void    enviar_storage_guardar_checkpoint(int socket, const char* nombre, const void* contenido, uint32_t tamanio);
+bool    deserializar_storage_guardar_checkpoint(const void* stream, uint32_t size, char** nombre, void** contenido, uint32_t* tamanio);
+void    enviar_storage_respuesta_guardar(int socket, int32_t status);
+bool    deserializar_storage_respuesta_guardar(const void* stream, uint32_t size, int32_t* status);
 
 void    enviar_placa_finalizar_job(int socket, uint32_t jid);
 bool    deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid);

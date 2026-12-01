@@ -126,6 +126,27 @@ void* atender_cliente(void* arg) {
                 }
                 break;
             }
+			              case STORAGE_GUARDAR_CHECKPOINT: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    char* nombre = NULL;
+                    void* contenido = NULL;
+                    uint32_t tamanio = 0;
+                    if (deserializar_storage_guardar_checkpoint(buffer->stream, buffer->size, &nombre, &contenido, &tamanio)) {
+                        // fs_guardar ya loguea la solicitud, los errores (sin espacio / directorio lleno) y el guardado completado
+                        t_fs_resultado resultado = fs_guardar(storage_fs, nombre, contenido, tamanio);
+                        enviar_storage_respuesta_guardar(socket_cliente, resultado == FS_OK ? OPERACION_OK : OPERACION_ERROR);
+                        free(nombre);
+                        free(contenido);
+                    } else {
+                        // Se responde igual para que el Planificador no quede bloqueado esperando
+                        log_error(storage_logger, "Paquete de guardar checkpoint mal formado recibido de %s", cliente->nombre);
+                        enviar_storage_respuesta_guardar(socket_cliente, OPERACION_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
             default:
                 log_warning(storage_logger, "Operación desconocida recibida de %s: %d", cliente->nombre, cod_op);
                 break;

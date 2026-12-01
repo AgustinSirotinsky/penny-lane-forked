@@ -851,6 +851,61 @@ bool deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_
     return leer_campo_uint32(stream, size, &offset, jid);
 }
 
+// --- Protocolo Storage ---
+
+// Planificador -> Storage: [nombre (string)] [tamanio (uint32)] [contenido (tamanio bytes)]
+void enviar_storage_guardar_checkpoint(int socket, const char* nombre, const void* contenido, uint32_t tamanio) {
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_string(&buffer, nombre);
+    buffer_empaquetar_uint32(&buffer, tamanio);
+    buffer_empaquetar_bytes(&buffer, contenido, tamanio);
+
+    t_paquete paquete = {
+        .codigo_operacion = STORAGE_GUARDAR_CHECKPOINT,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, socket);
+    free(buffer.stream);
+}
+
+// nombre y contenido se devuelven con malloc
+bool deserializar_storage_guardar_checkpoint(const void* stream, uint32_t size, char** nombre, void** contenido, uint32_t* tamanio) {
+    if (nombre == NULL || contenido == NULL || tamanio == NULL) return false;
+    *nombre = NULL;
+    *contenido = NULL;
+
+    uint32_t offset = 0;
+    if (!buffer_desempaquetar_string(stream, size, &offset, nombre)) return false;
+
+    // El contenido tiene que ocupar exactamente lo que queda del buffer
+    if (!buffer_desempaquetar_uint32(stream, size, &offset, tamanio) ||
+        offset + *tamanio != size ||
+        !buffer_desempaquetar_bytes_alloc(stream, size, &offset, contenido, *tamanio)) {
+        free(*nombre);
+        *nombre = NULL;
+        return false;
+    }
+    return true;
+}
+
+// Storage -> Planificador: OPERACION_OK u OPERACION_ERROR
+void enviar_storage_respuesta_guardar(int socket, int32_t status) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = STORAGE_RESPUESTA_GUARDAR;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_storage_respuesta_guardar(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
 void enviar_syscall_bloqueante(int socket_planificador,
                                t_syscall_tipo tipo,
                                const t_contexto_ejecucion* contexto,
