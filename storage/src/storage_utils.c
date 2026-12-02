@@ -147,6 +147,27 @@ void* atender_cliente(void* arg) {
                 }
                 break;
             }
+								                   case STORAGE_ELIMINAR_CHECKPOINT: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    char* nombre = NULL;
+                    if (deserializar_storage_eliminar_checkpoint(buffer->stream, buffer->size, &nombre)) {
+                        // fs_eliminar ya loguea la solicitud, el "no existe" y la eliminación completada
+                        t_fs_resultado resultado = fs_eliminar(storage_fs, nombre);
+                        int32_t status =
+                            resultado == FS_OK             ? STORAGE_ELIMINAR_OK :
+                            resultado == FS_ERROR_NO_EXISTE ? STORAGE_ELIMINAR_NO_EXISTE :
+                                                              STORAGE_ELIMINAR_ERROR;
+                        enviar_storage_respuesta_eliminar(socket_cliente, status);
+                        free(nombre);
+                    } else {
+                        log_error(storage_logger, "Paquete de eliminar checkpoint mal formado recibido de %s", cliente->nombre);
+                        enviar_storage_respuesta_eliminar(socket_cliente, STORAGE_ELIMINAR_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
             default:
                 log_warning(storage_logger, "Operación desconocida recibida de %s: %d", cliente->nombre, cod_op);
                 break;
