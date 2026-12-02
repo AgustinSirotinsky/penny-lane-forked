@@ -235,6 +235,119 @@ static void test_fetch_y_creacion_job(void) {
     free(path_res);
 }
 
+static void test_protocolo_placa(void) {
+    // 1. Primitivas
+    t_buffer buf = { .size = 0, .stream = NULL };
+    buffer_empaquetar_uint32(&buf, 12345);
+    buffer_empaquetar_int32(&buf, -9876);
+    buffer_empaquetar_string(&buf, "Hola Placa");
+    const char bin_data[] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    buffer_empaquetar_bytes(&buf, bin_data, sizeof(bin_data));
+
+    uint32_t offset = 0;
+    uint32_t u32_res = 0;
+    int32_t i32_res = 0;
+    char* str_res = NULL;
+    char bin_res[4];
+
+    CU_ASSERT_TRUE(buffer_desempaquetar_uint32(buf.stream, buf.size, &offset, &u32_res));
+    CU_ASSERT_EQUAL(u32_res, 12345);
+    CU_ASSERT_TRUE(buffer_desempaquetar_int32(buf.stream, buf.size, &offset, &i32_res));
+    CU_ASSERT_EQUAL(i32_res, -9876);
+    CU_ASSERT_TRUE(buffer_desempaquetar_string(buf.stream, buf.size, &offset, &str_res));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(str_res);
+    CU_ASSERT_STRING_EQUAL(str_res, "Hola Placa");
+    free(str_res);
+    CU_ASSERT_TRUE(buffer_desempaquetar_bytes(buf.stream, buf.size, &offset, bin_res, 4));
+    CU_ASSERT_EQUAL(memcmp(bin_res, bin_data, 4), 0);
+    free(buf.stream);
+
+    // 2. PLACA_ASIGNAR_ESPACIO (formato directo)
+    uint32_t jid_asig = 10, tam_asig = 256;
+    char raw_asig[8];
+    memcpy(raw_asig, &jid_asig, 4);
+    memcpy(raw_asig + 4, &tam_asig, 4);
+    uint32_t out_jid = 0, out_tam = 0;
+    CU_ASSERT_TRUE(deserializar_placa_asignar_espacio(raw_asig, 8, &out_jid, &out_tam));
+    CU_ASSERT_EQUAL(out_jid, 10);
+    CU_ASSERT_EQUAL(out_tam, 256);
+
+    // 3. PLACA_ASIGNAR_ESPACIO (formato agregar_a_paquete)
+    t_paquete* paq_asig = crear_paquete();
+    paq_asig->codigo_operacion = PLACA_ASIGNAR_ESPACIO;
+    agregar_a_paquete(paq_asig, &jid_asig, sizeof(uint32_t));
+    agregar_a_paquete(paq_asig, &tam_asig, sizeof(uint32_t));
+    out_jid = 0; out_tam = 0;
+    CU_ASSERT_TRUE(deserializar_placa_asignar_espacio(paq_asig->buffer->stream, paq_asig->buffer->size, &out_jid, &out_tam));
+    CU_ASSERT_EQUAL(out_jid, 10);
+    CU_ASSERT_EQUAL(out_tam, 256);
+    eliminar_paquete(paq_asig);
+
+    // 4. PLACA_OBTENER_MARCO
+    uint32_t jid_om = 5, pag_om = 3;
+    t_paquete* paq_om = crear_paquete();
+    paq_om->codigo_operacion = PLACA_OBTENER_MARCO;
+    agregar_a_paquete(paq_om, &jid_om, sizeof(uint32_t));
+    agregar_a_paquete(paq_om, &pag_om, sizeof(uint32_t));
+    uint32_t out_jom = 0, out_pom = 0;
+    CU_ASSERT_TRUE(deserializar_placa_obtener_marco(paq_om->buffer->stream, paq_om->buffer->size, &out_jom, &out_pom));
+    CU_ASSERT_EQUAL(out_jom, 5);
+    CU_ASSERT_EQUAL(out_pom, 3);
+    eliminar_paquete(paq_om);
+
+    // 5. PLACA_CARGA_PAGINA
+    t_paquete* paq_cp = crear_paquete();
+    paq_cp->codigo_operacion = PLACA_CARGA_PAGINA;
+    agregar_a_paquete(paq_cp, &jid_om, sizeof(uint32_t));
+    agregar_a_paquete(paq_cp, &pag_om, sizeof(uint32_t));
+    uint32_t out_jcp = 0, out_pcp = 0;
+    CU_ASSERT_TRUE(deserializar_placa_carga_pagina(paq_cp->buffer->stream, paq_cp->buffer->size, &out_jcp, &out_pcp));
+    CU_ASSERT_EQUAL(out_jcp, 5);
+    CU_ASSERT_EQUAL(out_pcp, 3);
+    eliminar_paquete(paq_cp);
+
+    // 6. PLACA_DESLOCKEO_PAGINAS y PLACA_FINALIZAR_JOB
+    uint32_t jid_dl = 42;
+    t_paquete* paq_dl = crear_paquete();
+    paq_dl->codigo_operacion = PLACA_DESLOCKEO_PAGINAS;
+    agregar_a_paquete(paq_dl, &jid_dl, sizeof(uint32_t));
+    uint32_t out_jdl = 0;
+    CU_ASSERT_TRUE(deserializar_placa_deslockeo_paginas(paq_dl->buffer->stream, paq_dl->buffer->size, &out_jdl));
+    CU_ASSERT_EQUAL(out_jdl, 42);
+    eliminar_paquete(paq_dl);
+
+    t_paquete* paq_fj = crear_paquete();
+    paq_fj->codigo_operacion = PLACA_FINALIZAR_JOB;
+    agregar_a_paquete(paq_fj, &jid_dl, sizeof(uint32_t));
+    uint32_t out_jfj = 0;
+    CU_ASSERT_TRUE(deserializar_placa_finalizar_job(paq_fj->buffer->stream, paq_fj->buffer->size, &out_jfj));
+    CU_ASSERT_EQUAL(out_jfj, 42);
+    eliminar_paquete(paq_fj);
+
+    // 7. PLACA_ESCRIBIR_MEMORIA
+    const char data_wr[] = "TestData1234";
+    uint32_t tam_wr = sizeof(data_wr);
+    uint32_t df_wr = 128;
+    t_paquete* paq_wr = crear_paquete();
+    paq_wr->codigo_operacion = PLACA_ESCRIBIR_MEMORIA;
+    agregar_a_paquete(paq_wr, &jid_dl, sizeof(uint32_t));
+    agregar_a_paquete(paq_wr, &df_wr, sizeof(uint32_t));
+    agregar_a_paquete(paq_wr, &tam_wr, sizeof(uint32_t));
+    agregar_a_paquete(paq_wr, (void*)data_wr, tam_wr);
+
+    uint32_t out_jwr = 0, out_dfwr = 0, out_tamwr = 0;
+    void* out_byteswr = NULL;
+    CU_ASSERT_TRUE(deserializar_placa_escribir_memoria(paq_wr->buffer->stream, paq_wr->buffer->size,
+                                                       &out_jwr, &out_dfwr, &out_tamwr, &out_byteswr));
+    CU_ASSERT_EQUAL(out_jwr, 42);
+    CU_ASSERT_EQUAL(out_dfwr, 128);
+    CU_ASSERT_EQUAL(out_tamwr, tam_wr);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(out_byteswr);
+    CU_ASSERT_EQUAL(memcmp(out_byteswr, data_wr, tam_wr), 0);
+    free(out_byteswr);
+    eliminar_paquete(paq_wr);
+}
+
 int main(void) {
     if (CUE_SUCCESS != CU_initialize_registry()) {
         return CU_get_error();
@@ -251,7 +364,8 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_serializacion_deserializacion_contexto", test_serializacion_deserializacion_contexto)) ||
         (NULL == CU_add_test(suite, "test_serializacion_desalojo", test_serializacion_desalojo)) ||
         (NULL == CU_add_test(suite, "test_casos_borde_y_seguridad", test_casos_borde_y_seguridad)) ||
-        (NULL == CU_add_test(suite, "test_fetch_y_creacion_job", test_fetch_y_creacion_job))) {
+        (NULL == CU_add_test(suite, "test_fetch_y_creacion_job", test_fetch_y_creacion_job)) ||
+        (NULL == CU_add_test(suite, "test_protocolo_placa", test_protocolo_placa))) {
         CU_cleanup_registry();
         return CU_get_error();
     }

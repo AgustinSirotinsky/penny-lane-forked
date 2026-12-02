@@ -8,6 +8,9 @@
 #include <errno.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <limits.h>
+
+int RR_QUANTUM = 1500;
 
 pthread_t       hilo_planificador_corto_plazo;
 t_queue*        cores_libres = NULL;
@@ -17,6 +20,488 @@ sem_t           sem_cores_disponibles;
 static volatile bool corto_plazo_activo = false;
 static int           proximo_core_id = 1;
 static pthread_mutex_t mutex_core_id = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mutex_socket_placa = PTHREAD_MUTEX_INITIALIZER;
+static inline int64_t obtener_timestamp_actual_ms(void);
+
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t condicion;
+    uint64_t siguiente_ticket;
+    uint64_t ticket_en_servicio;
+} t_cola_servicio;
+
+static t_cola_servicio servicio_loader = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .condicion = PTHREAD_COND_INITIALIZER
+};
+static t_cola_servicio servicio_labeler = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .condicion = PTHREAD_COND_INITIALIZER
+};
+static t_cola_servicio servicio_logger = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .condicion = PTHREAD_COND_INITIALIZER
+};
+
+static uint64_t reservar_turno_servicio(t_cola_servicio* servicio) {
+    pthread_mutex_lock(&servicio->mutex);
+    uint64_t ticket = servicio->siguiente_ticket++;
+    pthread_mutex_unlock(&servicio->mutex);
+    return ticket;
+}
+
+static void esperar_turno_servicio(t_cola_servicio* servicio, uint64_t ticket) {
+    pthread_mutex_lock(&servicio->mutex);
+    while (ticket != servicio->ticket_en_servicio) {
+        pthread_cond_wait(&servicio->condicion, &servicio->mutex);
+    }
+    pthread_mutex_unlock(&servicio->mutex);
+}
+
+static void finalizar_turno_servicio(t_cola_servicio* servicio) {
+    pthread_mutex_lock(&servicio->mutex);
+    servicio->ticket_en_servicio++;
+    pthread_cond_broadcast(&servicio->condicion);
+    pthread_mutex_unlock(&servicio->mutex);
+}
+
+static void devolver_job_a_ready(t_pcb* pcb) {
+    pthread_mutex_lock(&mutex_cola_exec);
+    list_remove_element(cola_exec->elements, pcb);
+    pthread_mutex_unlock(&mutex_cola_exec);
+
+    pcb->estado = ESTADO_READY;
+    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+    pthread_mutex_lock(&mutex_cola_ready);
+    queue_push(cola_ready, pcb);
+    pthread_mutex_unlock(&mutex_cola_ready);
+    log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
+    sem_post(&sem_jobs_en_ready);
+}
+
+static bool cargar_pagina_en_placa(uint32_t jid, uint32_t nro_pagina) {
+    if (socket_placa < 0) {
+        log_error(planificador_logger, "No se puede cargar página: Placa no está conectada");
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_placa_carga_pagina(socket_placa, jid, nro_pagina);
+
+    int cod_op = 0;
+    bool cargada = false;
+    if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op)) {
+        log_error(planificador_logger, "Error al recibir respuesta de Placa al cargar JID %u página %u",
+                  jid, nro_pagina);
+    } else if (cod_op != PLACA_RESPUESTA_CARGA) {
+        log_error(planificador_logger, "Respuesta inesperada de Placa al cargar página: %d", cod_op);
+    } else {
+        t_buffer* buffer = recibir_buffer(socket_placa);
+        if (buffer == NULL) {
+            log_error(planificador_logger, "Respuesta vacía de Placa al cargar JID %u página %u",
+                      jid, nro_pagina);
+        } else {
+            int32_t status = OPERACION_ERROR;
+            if (deserializar_placa_respuesta_carga(buffer->stream, (uint32_t)buffer->size, &status) &&
+                status == OPERACION_OK) {
+                cargada = true;
+            } else {
+                log_error(planificador_logger, "Placa no pudo cargar JID %u página %u",
+                          jid, nro_pagina);
+            }
+            eliminar_buffer(buffer);
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return cargada;
+}
+
+static bool deslockear_paginas_en_placa(uint32_t jid) {
+    if (socket_placa < 0) {
+        log_error(planificador_logger, "No se pueden deslockear páginas del Job %u: Placa no está conectada", jid);
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_placa_deslockeo_paginas(socket_placa, jid);
+
+    int cod_op = 0;
+    bool deslockeadas = false;
+    if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op)) {
+        log_error(planificador_logger, "Error al recibir respuesta de Placa al deslockear JID %u", jid);
+    } else if (cod_op != PLACA_RESPUESTA_DESLOCKEO) {
+        log_error(planificador_logger, "Respuesta inesperada de Placa al deslockear páginas: %d", cod_op);
+    } else {
+        t_buffer* buffer = recibir_buffer(socket_placa);
+        if (buffer == NULL) {
+            log_error(planificador_logger, "Respuesta vacía de Placa al deslockear JID %u", jid);
+        } else {
+            int32_t status = OPERACION_ERROR;
+            if (deserializar_placa_respuesta_deslockeo(buffer->stream, (uint32_t)buffer->size, &status) &&
+                status == OPERACION_OK) {
+                deslockeadas = true;
+            } else {
+                log_error(planificador_logger, "Placa no pudo deslockear las páginas del Job %u", jid);
+            }
+            eliminar_buffer(buffer);
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_socket_placa);
+    if (deslockeadas) {
+        log_info(planificador_logger, "## (%u) - Deslockeo de páginas", jid);
+    }
+    return deslockeadas;
+}
+
+static bool ejecutar_syscall_memoria_placa(t_syscall_tipo tipo,
+                                          uint32_t jid,
+                                          uint32_t valor,
+                                          uint32_t* resultado) {
+    if (socket_placa < 0) {
+        log_error(planificador_logger, "No se puede atender syscall de memoria: Placa no está conectada");
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    int cod_op = 0;
+    bool ok = false;
+    if (tipo == SYSCALL_TIPO_ALLOC) {
+        enviar_placa_asignar_espacio(socket_placa, jid, valor);
+        if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) == (ssize_t)sizeof(cod_op) &&
+            cod_op == PLACA_RESPUESTA_ASIGNAR) {
+            t_buffer* respuesta = recibir_buffer(socket_placa);
+            uint32_t direccion_logica = 0;
+            ok = respuesta != NULL &&
+                deserializar_placa_respuesta_asignar(respuesta->stream,
+                                                      (uint32_t)respuesta->size,
+                                                      &direccion_logica) &&
+                direccion_logica != UINT32_MAX;
+            if (respuesta != NULL) eliminar_buffer(respuesta);
+            if (ok && resultado != NULL) *resultado = direccion_logica;
+        } else {
+            log_error(planificador_logger, "Respuesta inválida de Placa al asignar memoria al Job %u", jid);
+        }
+    } else if (tipo == SYSCALL_TIPO_FREE) {
+        enviar_placa_liberar_espacio(socket_placa, jid, valor);
+        if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) == (ssize_t)sizeof(cod_op) &&
+            cod_op == PLACA_RESPUESTA_LIBERAR) {
+            t_buffer* respuesta = recibir_buffer(socket_placa);
+            int32_t status = OPERACION_ERROR;
+            ok = respuesta != NULL &&
+                deserializar_placa_respuesta_liberar(respuesta->stream,
+                                                      (uint32_t)respuesta->size, &status) &&
+                status == OPERACION_OK;
+            if (respuesta != NULL) eliminar_buffer(respuesta);
+        } else {
+            log_error(planificador_logger, "Respuesta inválida de Placa al liberar memoria del Job %u", jid);
+        }
+    }
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return ok;
+}
+
+static void responder_syscall_no_bloqueante(int socket_core, int32_t status, uint32_t resultado) {
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_int32(&buffer, status);
+    buffer_empaquetar_uint32(&buffer, resultado);
+    t_paquete paquete = {
+        .codigo_operacion = SYSCALL_RESPUESTA,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, socket_core);
+    free(buffer.stream);
+}
+
+static bool procesar_syscall_no_bloqueante(t_pcb* pcb, t_core* core) {
+    t_buffer* buffer = recibir_buffer(core->socket);
+    uint32_t tipo_u32 = 0;
+    uint32_t jid = 0;
+    uint32_t valor = 0;
+    uint32_t offset = 0;
+    char* path_script = NULL;
+    bool request_ok = buffer != NULL &&
+        buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size, &offset, &tipo_u32) &&
+        buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size, &offset, &jid) &&
+        buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size, &offset, &valor) &&
+        buffer_desempaquetar_string(buffer->stream, (uint32_t)buffer->size, &offset, &path_script) &&
+        offset == (uint32_t)buffer->size &&
+        jid == pcb->jid &&
+        (tipo_u32 == SYSCALL_TIPO_INIT_JOB || tipo_u32 == SYSCALL_TIPO_ALLOC ||
+         tipo_u32 == SYSCALL_TIPO_FREE) &&
+        (tipo_u32 != SYSCALL_TIPO_INIT_JOB || (path_script != NULL && path_script[0] != '\0'));
+    if (buffer != NULL) eliminar_buffer(buffer);
+
+    bool ok = false;
+    uint32_t resultado = 0;
+    if (request_ok) {
+        t_syscall_tipo tipo = (t_syscall_tipo)tipo_u32;
+        pcb->cant_syscalls++;
+        if (tipo == SYSCALL_TIPO_INIT_JOB) {
+            log_info(planificador_logger, "## (%u) - Solicitó syscall: INIT_JOB", pcb->jid);
+            uint32_t nuevo_jid = planificador_crear_job(path_script);
+            ok = nuevo_jid != UINT32_MAX;
+        } else {
+            log_info(planificador_logger, "## (%u) - Solicitó syscall: %s", pcb->jid,
+                     tipo == SYSCALL_TIPO_ALLOC ? "ALLOC" : "FREE");
+            ok = ejecutar_syscall_memoria_placa(tipo, jid, valor, &resultado);
+        }
+    } else {
+        log_error(planificador_logger, "Solicitud de syscall no bloqueante inválida desde Core %d", core->id);
+    }
+
+    free(path_script);
+    responder_syscall_no_bloqueante(core->socket,
+                                    ok ? OPERACION_OK : OPERACION_ERROR,
+                                    resultado);
+    return request_ok;
+}
+
+static bool escribir_datos_en_placa(uint32_t jid,
+                                    const t_rango_direccion_fisica* rangos,
+                                    uint32_t cant_rangos,
+                                    const void* datos,
+                                    uint32_t tamanio) {
+    uint64_t bytes_rangos = 0;
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        bytes_rangos += rangos[i].tamanio;
+    }
+    if (bytes_rangos != tamanio || (tamanio > 0 && datos == NULL) || socket_placa < 0) {
+        log_error(planificador_logger, "Rangos físicos inválidos para escribir memoria del Job %u", jid);
+        return false;
+    }
+
+    bool ok = true;
+    uint32_t offset = 0;
+    pthread_mutex_lock(&mutex_socket_placa);
+    for (uint32_t i = 0; i < cant_rangos && ok; i++) {
+        log_info(planificador_logger,
+                 "## (%u) - Escritura - Dirección Física: %u - Tamaño: %u",
+                 jid, rangos[i].direccion_fisica, rangos[i].tamanio);
+        enviar_placa_escribir_memoria(socket_placa, jid, rangos[i].direccion_fisica,
+                                      rangos[i].tamanio, (const char*)datos + offset);
+        int cod_op = 0;
+        if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op) ||
+            cod_op != PLACA_RESPUESTA_ESCRIBIR) {
+            log_error(planificador_logger, "Respuesta inválida de Placa al escribir memoria del Job %u", jid);
+            ok = false;
+            break;
+        }
+
+        t_buffer* respuesta = recibir_buffer(socket_placa);
+        int32_t status = OPERACION_ERROR;
+        if (respuesta == NULL ||
+            !deserializar_placa_respuesta_escribir(respuesta->stream,
+                                                   respuesta != NULL ? (uint32_t)respuesta->size : 0,
+                                                   &status) ||
+            status != OPERACION_OK) {
+            log_error(planificador_logger, "Placa rechazó escritura de memoria del Job %u", jid);
+            ok = false;
+        }
+        eliminar_buffer(respuesta);
+        offset += rangos[i].tamanio;
+    }
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return ok;
+}
+
+static bool leer_datos_de_placa(uint32_t jid,
+                                const t_rango_direccion_fisica* rangos,
+                                uint32_t cant_rangos,
+                                void* datos,
+                                uint32_t tamanio) {
+    uint64_t bytes_rangos = 0;
+    for (uint32_t i = 0; i < cant_rangos; i++) bytes_rangos += rangos[i].tamanio;
+    if (bytes_rangos != tamanio || (tamanio > 0 && datos == NULL) || socket_placa < 0) {
+        log_error(planificador_logger, "Rangos físicos inválidos para leer memoria del Job %u", jid);
+        return false;
+    }
+
+    bool ok = true;
+    uint32_t offset = 0;
+    pthread_mutex_lock(&mutex_socket_placa);
+    for (uint32_t i = 0; i < cant_rangos && ok; i++) {
+        log_info(planificador_logger,
+                 "## (%u) - Lectura - Dirección Física: %u - Tamaño: %u",
+                 jid, rangos[i].direccion_fisica, rangos[i].tamanio);
+        enviar_placa_leer_memoria(socket_placa, jid, rangos[i].direccion_fisica, rangos[i].tamanio);
+        int cod_op = 0;
+        if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op) ||
+            cod_op != PLACA_RESPUESTA_LEER) {
+            log_error(planificador_logger, "Respuesta inválida de Placa al leer memoria del Job %u", jid);
+            ok = false;
+            break;
+        }
+
+        t_buffer* respuesta = recibir_buffer(socket_placa);
+        void* bytes = NULL;
+        uint32_t tamanio_leido = 0;
+        if (respuesta == NULL ||
+            !deserializar_placa_respuesta_leer(respuesta->stream,
+                                               respuesta != NULL ? (uint32_t)respuesta->size : 0,
+                                               &bytes, &tamanio_leido) ||
+            tamanio_leido != rangos[i].tamanio || bytes == NULL) {
+            log_error(planificador_logger, "Placa devolvió datos incompletos del Job %u", jid);
+            ok = false;
+        } else {
+            memcpy((char*)datos + offset, bytes, tamanio_leido);
+        }
+        free(bytes);
+        eliminar_buffer(respuesta);
+        offset += rangos[i].tamanio;
+    }
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return ok;
+}
+
+static bool ejecutar_load_batch(uint32_t jid,
+                               const char* nombre,
+                               const t_rango_direccion_fisica* rangos,
+                               uint32_t cant_rangos,
+                               uint32_t tamanio) {
+    if (planificador_config == NULL ||
+        !config_has_property(planificador_config, "PATH_DATOS")) {
+        log_error(planificador_logger, "Falta PATH_DATOS para atender LOAD_BATCH");
+        return false;
+    }
+
+    if (nombre == NULL || nombre[0] == '\0' || strstr(nombre, "..") != NULL ||
+        strchr(nombre, '/') != NULL || strchr(nombre, '\\') != NULL) {
+        log_error(planificador_logger, "Nombre de archivo inválido para LOAD_BATCH: %s",
+                  nombre != NULL ? nombre : "(null)");
+        return false;
+    }
+
+    const char* directorio = config_get_string_value(planificador_config, "PATH_DATOS");
+    if (directorio == NULL || directorio[0] == '\0') {
+        log_error(planificador_logger, "PATH_DATOS vacío para atender LOAD_BATCH");
+        return false;
+    }
+    char path[PATH_MAX];
+    int path_len = snprintf(path, sizeof(path), "%s%s%s", directorio,
+                            directorio[strlen(directorio) - 1] == '/' ? "" : "/", nombre);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+        log_error(planificador_logger, "Ruta de datos demasiado larga para LOAD_BATCH");
+        return false;
+    }
+
+    FILE* archivo = fopen(path, "rb");
+    if (archivo == NULL) {
+        log_error(planificador_logger, "No se pudo abrir archivo de LOAD_BATCH: %s", path);
+        return false;
+    }
+
+    void* datos = malloc(tamanio > 0 ? tamanio : 1);
+    if (datos == NULL) {
+        fclose(archivo);
+        log_error(planificador_logger, "Sin memoria para leer archivo de LOAD_BATCH: %s", path);
+        return false;
+    }
+    size_t leidos = fread(datos, 1, tamanio, archivo);
+    bool lectura_ok = leidos == tamanio && !ferror(archivo);
+    fclose(archivo);
+
+    if (!lectura_ok) {
+        log_error(planificador_logger, "El archivo %s no contiene los %u bytes solicitados",
+                  path, tamanio);
+        free(datos);
+        return false;
+    }
+
+    if (config_has_property(planificador_config, "RETARDO_LOADER")) {
+        int retardo_ms = config_get_int_value(planificador_config, "RETARDO_LOADER");
+        if (retardo_ms > 0) usleep((useconds_t)retardo_ms * 1000);
+    }
+
+    bool ok = escribir_datos_en_placa(jid, rangos, cant_rangos, datos, tamanio);
+    free(datos);
+    if (ok) {
+        log_info(planificador_logger, "## JID: %u - LOAD_BATCH %s - Tamaño: %u completado",
+                 jid, nombre, tamanio);
+    }
+    return ok;
+}
+
+static bool ejecutar_label(uint32_t jid,
+                           const t_rango_direccion_fisica* rangos,
+                           uint32_t cant_rangos,
+                           uint32_t tamanio) {
+    log_info(planificador_logger, "## (%u) - Ingrese %u caracteres:", jid, tamanio);
+    char* entrada = readline("Ingrese el texto para LABEL: ");
+    if (entrada == NULL) {
+        log_error(planificador_logger, "No se recibió entrada para LABEL del Job %u", jid);
+        return false;
+    }
+    size_t largo = strlen(entrada);
+    if (largo < tamanio) {
+        log_error(planificador_logger, "LABEL del Job %u requiere %u caracteres, se recibieron %zu",
+                  jid, tamanio, largo);
+        free(entrada);
+        return false;
+    }
+
+    bool ok = escribir_datos_en_placa(jid, rangos, cant_rangos, entrada, tamanio);
+    if (ok) log_info(planificador_logger, "## JID: %u - LABEL - Tamaño: %u completado", jid, tamanio);
+    free(entrada);
+    return ok;
+}
+
+static bool ejecutar_report(uint32_t jid,
+                            const t_rango_direccion_fisica* rangos,
+                            uint32_t cant_rangos,
+                            uint32_t tamanio) {
+    if (planificador_config == NULL ||
+        !config_has_property(planificador_config, "PATH_REPORTES")) {
+        log_error(planificador_logger, "Falta PATH_REPORTES para atender REPORT");
+        return false;
+    }
+
+    void* datos = malloc(tamanio > 0 ? tamanio : 1);
+    if (datos == NULL) {
+        log_error(planificador_logger, "Sin memoria para REPORT del Job %u", jid);
+        return false;
+    }
+    if (!leer_datos_de_placa(jid, rangos, cant_rangos, datos, tamanio)) {
+        free(datos);
+        return false;
+    }
+
+    const char* path = config_get_string_value(planificador_config, "PATH_REPORTES");
+    FILE* archivo = fopen(path, "a");
+    if (archivo == NULL) {
+        log_error(planificador_logger, "No se pudo abrir archivo de reportes: %s", path);
+        free(datos);
+        return false;
+    }
+
+    bool ok = fprintf(archivo, "JID %u: ", jid) >= 0;
+    for (uint32_t i = 0; i < tamanio && ok; i++) {
+        ok = fprintf(archivo, "%02X", ((const unsigned char*)datos)[i]) >= 0;
+    }
+    if (ok) ok = fputc('\n', archivo) != EOF;
+    if (fclose(archivo) != 0) ok = false;
+    free(datos);
+
+    if (ok) {
+        log_info(planificador_logger, "## JID: %u - REPORT - Tamaño: %u completado", jid, tamanio);
+    } else {
+        log_error(planificador_logger, "Error al escribir reporte del Job %u", jid);
+    }
+    return ok;
+}
+
+bool planificador_notificar_creacion_job_placa(uint32_t jid, const char* path_script) {
+    if (socket_placa < 0) {
+        log_warning(planificador_logger, "No se notificó a Placa la creación del Job %u: Placa no conectada", jid);
+        return false;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    enviar_creacion_job(socket_placa, jid, path_script);
+    pthread_mutex_unlock(&mutex_socket_placa);
+    return true;
+}
 
 static inline int64_t obtener_timestamp_actual_ms(void) {
     struct timeval tv;
@@ -517,11 +1002,18 @@ void* rutina_atencion_core(void* arg) {
         if (recv(core->socket, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
             log_warning(planificador_logger, "Core desconectado durante la ejecución del Job %u", pcb->jid);
 
+            if (timer_activo) {
+                pthread_cancel(hilo_timer);
+                pthread_join(hilo_timer, NULL);
+                timer_activo = false;
+            }
+
             // Devolver Job a READY ante desconexión inesperada del Core
             pthread_mutex_lock(&mutex_cola_exec);
             list_remove_element(cola_exec->elements, pcb);
             pthread_mutex_unlock(&mutex_cola_exec);
 
+            deslockear_paginas_en_placa(pcb->jid);
             pcb->estado = ESTADO_READY;
             pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
 
@@ -529,6 +1021,7 @@ void* rutina_atencion_core(void* arg) {
             queue_push(cola_ready, pcb);
             pthread_mutex_unlock(&mutex_cola_ready);
 
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
             sem_post(&sem_jobs_en_ready);
 
             close(core->socket);
@@ -544,6 +1037,142 @@ void* rutina_atencion_core(void* arg) {
             continue;
         }
 
+        if (cod_op == SYSCALL_NO_BLOQUEANTE) {
+            if (!procesar_syscall_no_bloqueante(pcb, core)) {
+                log_warning(planificador_logger,
+                            "El Job %u continúa tras una solicitud no bloqueante inválida", pcb->jid);
+            }
+            continue;
+        }
+
+        if (cod_op == SYSCALL_BLOQUEANTE) {
+            if (timer_activo) {
+                pthread_cancel(hilo_timer);
+                pthread_join(hilo_timer, NULL);
+                timer_activo = false;
+            }
+
+            t_buffer* buffer = recibir_buffer(core->socket);
+            if (buffer == NULL || buffer->size < (int)sizeof(t_contexto_ejecucion)) {
+                log_error(planificador_logger, "Solicitud LOAD_BATCH incompleta del Core %d", core->id);
+                eliminar_buffer(buffer);
+                devolver_job_a_ready(pcb);
+                planificador_liberar_core(core);
+                return NULL;
+            }
+
+            uint32_t offset = 0;
+            uint32_t tipo_u32 = 0;
+            t_contexto_ejecucion contexto_syscall;
+            bool request_ok = buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size,
+                                                          &offset, &tipo_u32) &&
+                offset + sizeof(contexto_syscall) <= (uint32_t)buffer->size;
+            if (request_ok) {
+                memcpy(&contexto_syscall, (char*)buffer->stream + offset, sizeof(contexto_syscall));
+                offset += sizeof(contexto_syscall);
+            } else {
+                memset(&contexto_syscall, 0, sizeof(contexto_syscall));
+            }
+            t_syscall_tipo tipo = (t_syscall_tipo)tipo_u32;
+            char* nombre = NULL;
+            uint32_t tamanio = 0;
+            uint32_t cant_rangos = 0;
+            request_ok = request_ok &&
+                buffer_desempaquetar_string(buffer->stream, (uint32_t)buffer->size, &offset, &nombre) &&
+                buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size,
+                                            &offset, &tamanio) &&
+                buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size,
+                                            &offset, &cant_rangos) &&
+                cant_rangos <= ((uint32_t)buffer->size - offset) / (2 * sizeof(uint32_t)) &&
+                offset + cant_rangos * 2 * sizeof(uint32_t) == (uint32_t)buffer->size &&
+                contexto_syscall.jid == pcb->jid &&
+                (tipo == SYSCALL_TIPO_LOAD_BATCH || tipo == SYSCALL_TIPO_LABEL ||
+                 tipo == SYSCALL_TIPO_REPORT) &&
+                (tipo != SYSCALL_TIPO_LOAD_BATCH || (nombre != NULL && nombre[0] != '\0'));
+
+            t_rango_direccion_fisica* rangos = request_ok && cant_rangos > 0
+                ? calloc(cant_rangos, sizeof(t_rango_direccion_fisica))
+                : NULL;
+            if (request_ok && cant_rangos > 0 && rangos == NULL) {
+                request_ok = false;
+            }
+            for (uint32_t i = 0; request_ok && i < cant_rangos; i++) {
+                uint32_t direccion_fisica = 0;
+                uint32_t tamanio_rango = 0;
+                request_ok =
+                    buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size,
+                                                &offset, &direccion_fisica) &&
+                    buffer_desempaquetar_uint32(buffer->stream, (uint32_t)buffer->size,
+                                                &offset, &tamanio_rango);
+                rangos[i].direccion_fisica = direccion_fisica;
+                rangos[i].tamanio = tamanio_rango;
+            }
+            eliminar_buffer(buffer);
+
+            if (!request_ok) {
+                log_error(planificador_logger, "Solicitud de syscall bloqueante inválida para Job %u", pcb->jid);
+                free(nombre);
+                free(rangos);
+                devolver_job_a_ready(pcb);
+                planificador_liberar_core(core);
+                return NULL;
+            }
+
+            pcb_actualizar_contexto(pcb, &contexto_syscall);
+            pcb->cant_syscalls++;
+            int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
+            pcb->rafaga_anterior = tiempo_actual_ms - pcb->tiempo_inicio_ejecucion;
+
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+            pthread_mutex_lock(&mutex_cola_blocked);
+            pcb->estado = ESTADO_BLOCKED;
+            queue_push(cola_blocked, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCKED", pcb->jid);
+            const char* nombre_syscall = tipo == SYSCALL_TIPO_LOAD_BATCH ? "LOAD_BATCH"
+                : (tipo == SYSCALL_TIPO_LABEL ? "LABEL" : "REPORT");
+            log_info(planificador_logger, "## (%u) - Solicitó syscall: %s", pcb->jid, nombre_syscall);
+            t_cola_servicio* servicio = tipo == SYSCALL_TIPO_LOAD_BATCH ? &servicio_loader
+                : (tipo == SYSCALL_TIPO_LABEL ? &servicio_labeler : &servicio_logger);
+            const char* nombre_servicio = tipo == SYSCALL_TIPO_LOAD_BATCH ? "Loader"
+                : (tipo == SYSCALL_TIPO_LABEL ? "Labeler" : "Logger");
+            uint64_t ticket_servicio = reservar_turno_servicio(servicio);
+            planificador_liberar_core(core);
+
+            esperar_turno_servicio(servicio, ticket_servicio);
+            log_info(planificador_logger, "## (%u) inicia %s", pcb->jid, nombre_servicio);
+            bool operacion_ok = tipo == SYSCALL_TIPO_LOAD_BATCH
+                ? ejecutar_load_batch(pcb->jid, nombre, rangos, cant_rangos, tamanio)
+                : (tipo == SYSCALL_TIPO_LABEL
+                    ? ejecutar_label(pcb->jid, rangos, cant_rangos, tamanio)
+                    : ejecutar_report(pcb->jid, rangos, cant_rangos, tamanio));
+            finalizar_turno_servicio(servicio);
+            if (!operacion_ok) {
+                log_error(planificador_logger, "Falló syscall %s del Job %u", nombre_syscall, pcb->jid);
+            }
+            deslockear_paginas_en_placa(pcb->jid);
+            log_info(planificador_logger, "## (%u) finalizó %s y pasa a READY",
+                     pcb->jid, nombre_servicio);
+
+            pthread_mutex_lock(&mutex_cola_blocked);
+            list_remove_element(cola_blocked->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+            log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+            sem_post(&sem_jobs_en_ready);
+
+            free(nombre);
+            free(rangos);
+            return NULL;
+        }
+
         if (cod_op == DESALOJO_JOB) {
             // El Job se desalojó: cancelar el timer de quantum si seguía activo
             if (timer_activo) {
@@ -557,13 +1186,29 @@ void* rutina_atencion_core(void* arg) {
                 log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
                 break;
             }
+            if (buffer->size < (int)(sizeof(t_contexto_ejecucion) + sizeof(uint32_t))) {
+                log_error(planificador_logger, "Buffer de desalojo incompleto para Job %u", pcb->jid);
+                eliminar_buffer(buffer);
+                break;
+            }
             t_motivo_desalojo motivo = MOTIVO_EXIT;
             t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
+            uint32_t parametro = 0;
+            bool parametro_valido = motivo != MOTIVO_PAGE_FAULT ||
+                deserializar_desalojo_parametro(buffer->stream, (uint32_t)buffer->size, &parametro);
             eliminar_buffer(buffer);
 
             if (ctx_actualizado != NULL) {
                 pcb_actualizar_contexto(pcb, ctx_actualizado);
                 contexto_destroy(ctx_actualizado);
+            } else {
+                log_error(planificador_logger, "No se pudo actualizar el contexto del Job %u", pcb->jid);
+                break;
+            }
+
+            if (!parametro_valido) {
+                log_error(planificador_logger, "Page Fault de Job %u sin número de página válido", pcb->jid);
+                break;
             }
 
             int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
@@ -627,8 +1272,42 @@ void* rutina_atencion_core(void* arg) {
                 sem_post(&sem_jobs_en_ready);
 
                 planificador_liberar_core(core);
+            } else if (motivo == MOTIVO_PAGE_FAULT) {
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pthread_mutex_lock(&mutex_cola_blocked);
+                pcb->estado = ESTADO_BLOCKED;
+                queue_push(cola_blocked, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+                pcb->cant_page_faults++;
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCKED", pcb->jid);
+                log_info(planificador_logger, "## (%u) Page Fault - Página: %u", pcb->jid, parametro);
+                planificador_liberar_core(core);
+
+                if (cargar_pagina_en_placa(pcb->jid, parametro)) {
+                    pthread_mutex_lock(&mutex_cola_blocked);
+                    list_remove_element(cola_blocked->elements, pcb);
+                    pthread_mutex_unlock(&mutex_cola_blocked);
+
+                    pcb->estado = ESTADO_READY;
+                    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+                    pthread_mutex_lock(&mutex_cola_ready);
+                    queue_push(cola_ready, pcb);
+                    pthread_mutex_unlock(&mutex_cola_ready);
+
+                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+                    sem_post(&sem_jobs_en_ready);
+                } else {
+                    log_error(planificador_logger,
+                              "Job %u permanece en BLOCKED porque falló la carga de página %u",
+                              pcb->jid, parametro);
+                }
             } else {
-                log_debug(planificador_logger, "Job %u desalojado con motivo %d", pcb->jid, motivo);
+                log_error(planificador_logger, "Motivo de desalojo no implementado para Job %u: %d",
+                          pcb->jid, motivo);
                 planificador_liberar_core(core);
             }
             break;

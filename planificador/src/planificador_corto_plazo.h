@@ -41,6 +41,7 @@ t_core* core_create(int id, int socket);
 void    core_destroy(t_core* core);
 void    planificador_registrar_core(int socket_core);
 void    planificador_liberar_core(t_core* core);
+bool    planificador_notificar_creacion_job_placa(uint32_t jid, const char* path_script);
 
 // Despacho y atención de retorno del Core
 void* rutina_atencion_core(void* arg);

@@ -106,5 +106,7 @@ typedef enum {
 // --- Serialización y Deserialización de Desalojo ---
 void*                 serializar_desalojo(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t* stream_size);
 t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desalojo* motivo);
+void*                 serializar_desalojo_con_parametro(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t parametro, uint32_t* stream_size);
+bool                  deserializar_desalojo_parametro(const void* stream, uint32_t size, uint32_t* parametro);
 
 #endif /* UTILS_PCB_H_ */

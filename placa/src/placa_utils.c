@@ -152,8 +152,123 @@ void* atender_cliente(void* arg) {
                     char* path_script = NULL;
                     if (deserializar_creacion_job(buffer->stream, buffer->size, &jid, &path_script)) {
                         placa_registrar_job(jid, path_script);
+                        memoria_registrar_job(jid);
                         log_info(placa_logger, "## JID: %u - Job Creado", jid);
                         free(path_script);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_ASIGNAR_ESPACIO: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t tamanio = 0;
+                    if (deserializar_placa_asignar_espacio(buffer->stream, buffer->size, &jid, &tamanio)) {
+                        uint32_t dir_logica = memoria_asignar_espacio(jid, tamanio);
+                        enviar_placa_respuesta_asignar(socket_cliente, dir_logica);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_LIBERAR_ESPACIO: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t dir_logica = 0;
+                    if (deserializar_placa_liberar_espacio(buffer->stream, buffer->size, &jid, &dir_logica)) {
+                        bool ok = memoria_liberar_espacio(jid, dir_logica);
+                        int32_t status = ok ? OPERACION_OK : OPERACION_ERROR;
+                        enviar_placa_respuesta_liberar(socket_cliente, status);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_OBTENER_MARCO: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t nro_pagina = 0;
+                    if (deserializar_placa_obtener_marco(buffer->stream, buffer->size, &jid, &nro_pagina)) {
+                        int32_t nro_marco = memoria_obtener_marco_mmu(jid, nro_pagina);
+                        enviar_placa_respuesta_marco(socket_cliente, nro_marco);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_CARGA_PAGINA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t nro_pagina = 0;
+                    if (deserializar_placa_carga_pagina(buffer->stream, buffer->size, &jid, &nro_pagina)) {
+                        bool ok = memoria_cargar_pagina(jid, nro_pagina);
+                        enviar_placa_respuesta_carga(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_LEER_MEMORIA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t dir_fisica = 0;
+                    uint32_t tamanio = 0;
+                    if (deserializar_placa_leer_memoria(buffer->stream, buffer->size, &jid, &dir_fisica, &tamanio)) {
+                        void* datos = malloc(tamanio > 0 ? tamanio : 1);
+                        if (datos != NULL && memoria_leer_fisica(jid, dir_fisica, tamanio, datos)) {
+                            enviar_placa_respuesta_leer(socket_cliente, datos, tamanio);
+                        } else {
+                            enviar_placa_respuesta_leer(socket_cliente, NULL, 0);
+                        }
+                        free(datos);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_ESCRIBIR_MEMORIA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t dir_fisica = 0;
+                    uint32_t tamanio = 0;
+                    void* datos = NULL;
+                    if (deserializar_placa_escribir_memoria(buffer->stream, buffer->size, &jid, &dir_fisica, &tamanio, &datos)) {
+                        bool ok = memoria_escribir_fisica(jid, dir_fisica, tamanio, datos);
+                        enviar_placa_respuesta_escribir(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
+                        free(datos);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_DESLOCKEO_PAGINAS: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    if (deserializar_placa_deslockeo_paginas(buffer->stream, buffer->size, &jid)) {
+                        bool ok = memoria_deslockear_paginas_job(jid);
+                        enviar_placa_respuesta_deslockeo(socket_cliente, ok ? OPERACION_OK : OPERACION_ERROR);
+                        log_debug(placa_logger, "## JID: %u - Páginas deslockeadas", jid);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PLACA_FINALIZAR_JOB: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    if (deserializar_placa_finalizar_job(buffer->stream, buffer->size, &jid)) {
+                        memoria_finalizar_job(jid);
+                        placa_desregistrar_job(jid);
+                        log_info(placa_logger, "## JID: %u - Job Finalizado y recursos liberados", jid);
                     }
                     eliminar_buffer(buffer);
                 }
@@ -179,6 +294,43 @@ void placa_inicializar_estructuras(void) {
         scripts_por_jid = dictionary_create();
     }
     pthread_mutex_unlock(&mutex_scripts);
+
+    uint32_t tam_memoria = 4096;
+    uint32_t tam_pagina = 64;
+    const char* path_offload = "/home/utnso/offload.dat";
+    uint32_t tam_offload = 65536;
+    uint32_t retardo_offload = 100;
+    const char* algoritmo_reemplazo = "CLOCK-M";
+    uint32_t retardo_memoria = 10;
+
+    if (placa_config != NULL) {
+        if (config_has_property(placa_config, "TAM_MEMORIA")) {
+            tam_memoria = (uint32_t) config_get_int_value(placa_config, "TAM_MEMORIA");
+        }
+        if (config_has_property(placa_config, "TAM_PAGINA")) {
+            tam_pagina = (uint32_t) config_get_int_value(placa_config, "TAM_PAGINA");
+        }
+        if (config_has_property(placa_config, "PATH_OFFLOAD")) {
+            path_offload = config_get_string_value(placa_config, "PATH_OFFLOAD");
+        }
+        if (config_has_property(placa_config, "TAM_OFFLOAD")) {
+            tam_offload = (uint32_t) config_get_int_value(placa_config, "TAM_OFFLOAD");
+        }
+        if (config_has_property(placa_config, "RETARDO_OFFLOAD")) {
+            retardo_offload = (uint32_t) config_get_int_value(placa_config, "RETARDO_OFFLOAD");
+        }
+        if (config_has_property(placa_config, "ALGORITMO_REEMPLAZO")) {
+            algoritmo_reemplazo = config_get_string_value(placa_config, "ALGORITMO_REEMPLAZO");
+        }
+        if (config_has_property(placa_config, "RETARDO_MEMORIA")) {
+            retardo_memoria = (uint32_t) config_get_int_value(placa_config, "RETARDO_MEMORIA");
+        }
+    }
+
+    memoria_usuario_inicializar(tam_memoria, tam_pagina);
+    memoria_usuario_set_algoritmo_reemplazo(algoritmo_reemplazo);
+    memoria_usuario_set_retardo_memoria(retardo_memoria);
+    offload_inicializar(path_offload, tam_offload, tam_pagina, retardo_offload);
 }
 
 void placa_destruir_estructuras(void) {
@@ -188,6 +340,9 @@ void placa_destruir_estructuras(void) {
         scripts_por_jid = NULL;
     }
     pthread_mutex_unlock(&mutex_scripts);
+
+    offload_destruir();
+    memoria_usuario_destruir();
 }
 
 void placa_registrar_job(uint32_t jid, const char* path_script) {
@@ -203,6 +358,20 @@ void placa_registrar_job(uint32_t jid, const char* path_script) {
         free(prev);
     }
     dictionary_put(scripts_por_jid, key, strdup(path_script != NULL ? path_script : ""));
+    pthread_mutex_unlock(&mutex_scripts);
+}
+
+void placa_desregistrar_job(uint32_t jid) {
+    char key[32];
+    snprintf(key, sizeof(key), "%u", jid);
+
+    pthread_mutex_lock(&mutex_scripts);
+    if (scripts_por_jid != NULL) {
+        char* prev = dictionary_remove(scripts_por_jid, key);
+        if (prev != NULL) {
+            free(prev);
+        }
+    }
     pthread_mutex_unlock(&mutex_scripts);
 }
 

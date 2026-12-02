@@ -170,3 +170,35 @@ t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desaloj
 
     return contexto;
 }
+
+void* serializar_desalojo_con_parametro(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t parametro, uint32_t* stream_size) {
+    if (contexto == NULL) {
+        if (stream_size != NULL) *stream_size = 0;
+        return NULL;
+    }
+
+    uint32_t total_size = sizeof(t_contexto_ejecucion) + 2 * sizeof(uint32_t);
+    void* stream = malloc(total_size);
+    if (stream == NULL) {
+        if (stream_size != NULL) *stream_size = 0;
+        return NULL;
+    }
+
+    memcpy(stream, contexto, sizeof(t_contexto_ejecucion));
+    uint32_t motivo_u32 = (uint32_t)motivo;
+    memcpy((char*)stream + sizeof(t_contexto_ejecucion), &motivo_u32, sizeof(uint32_t));
+    memcpy((char*)stream + sizeof(t_contexto_ejecucion) + sizeof(uint32_t), &parametro, sizeof(uint32_t));
+
+    if (stream_size != NULL) {
+        *stream_size = total_size;
+    }
+    return stream;
+}
+
+bool deserializar_desalojo_parametro(const void* stream, uint32_t size, uint32_t* parametro) {
+    if (stream == NULL || parametro == NULL) return false;
+    uint32_t offset = sizeof(t_contexto_ejecucion) + sizeof(uint32_t);
+    if (size < offset + sizeof(uint32_t)) return false;
+    memcpy(parametro, (const char*)stream + offset, sizeof(uint32_t));
+    return true;
+}

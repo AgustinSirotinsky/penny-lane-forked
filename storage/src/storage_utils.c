@@ -74,6 +74,15 @@ void* escuchar_conexiones(void* arg) {
     return NULL;
 }
 
+// Traduce el resultado del FS al status que se le responde al Planificador
+static int32_t status_storage(t_fs_resultado resultado) {
+    switch (resultado) {
+        case FS_OK:              return STORAGE_OK;
+        case FS_ERROR_NO_EXISTE: return STORAGE_NO_EXISTE;
+        default:                 return STORAGE_ERROR;
+    }
+}
+
 void* atender_cliente(void* arg) {
     t_cliente_storage* cliente = (t_cliente_storage*) arg;
     int socket_cliente = cliente->socket;
@@ -121,6 +130,66 @@ void* atender_cliente(void* arg) {
                         } else {
                             break;
                         }
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case STORAGE_GUARDAR_CHECKPOINT: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    char* nombre = NULL;
+                    void* contenido = NULL;
+                    uint32_t tamanio = 0;
+                    if (deserializar_storage_guardar_checkpoint(buffer->stream, buffer->size, &nombre, &contenido, &tamanio)) {
+                        // fs_guardar ya loguea la solicitud, los errores (sin espacio / directorio lleno) y el guardado completado
+                        t_fs_resultado resultado = fs_guardar(storage_fs, nombre, contenido, tamanio);
+                        enviar_storage_respuesta_guardar(socket_cliente, resultado == FS_OK ? OPERACION_OK : OPERACION_ERROR);
+                        free(nombre);
+                        free(contenido);
+                    } else {
+                        // Se responde igual para que el Planificador no quede bloqueado esperando
+                        log_error(storage_logger, "Paquete de guardar checkpoint mal formado recibido de %s", cliente->nombre);
+                        enviar_storage_respuesta_guardar(socket_cliente, OPERACION_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case STORAGE_ELIMINAR_CHECKPOINT: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    char* nombre = NULL;
+                    if (deserializar_storage_eliminar_checkpoint(buffer->stream, buffer->size, &nombre)) {
+                        // fs_eliminar ya loguea la solicitud, el "no existe" y la eliminación completada
+                        enviar_storage_respuesta_eliminar(socket_cliente, status_storage(fs_eliminar(storage_fs, nombre)));
+                        free(nombre);
+                    } else {
+                        log_error(storage_logger, "Paquete de eliminar checkpoint mal formado recibido de %s", cliente->nombre);
+                        enviar_storage_respuesta_eliminar(socket_cliente, STORAGE_ERROR);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case STORAGE_CARGAR_CHECKPOINT: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    char* nombre = NULL;
+                    if (deserializar_storage_cargar_checkpoint(buffer->stream, buffer->size, &nombre)) {
+                        // fs_cargar ya loguea la solicitud, el "no existe" y la carga completada
+                        void* contenido = NULL;
+                        uint32_t leidos = 0;
+                        int32_t status = status_storage(
+                            fs_cargar(storage_fs, nombre, FS_CARGAR_TODO, &contenido, &leidos, NULL));
+                        enviar_storage_respuesta_cargar(socket_cliente, status, contenido,
+                                                        status == STORAGE_OK ? leidos : 0);
+                        free(contenido);
+                        free(nombre);
+                    } else {
+                        // Se responde igual para que el Planificador no quede bloqueado esperando
+                        log_error(storage_logger, "Paquete de cargar checkpoint mal formado recibido de %s", cliente->nombre);
+                        enviar_storage_respuesta_cargar(socket_cliente, STORAGE_ERROR, NULL, 0);
                     }
                     eliminar_buffer(buffer);
                 }

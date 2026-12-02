@@ -128,13 +128,11 @@ uint32_t planificador_crear_job(const char* path_script) {
     queue_push(cola_new, pcb);
     pthread_mutex_unlock(&mutex_cola_new);
 
-    sem_post(&sem_jobs_en_new);
-
     log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb->jid);
 
-    if (socket_placa != -1) {
-        enviar_creacion_job(socket_placa, pcb->jid, pcb->path_script);
-    }
+    planificador_notificar_creacion_job_placa(pcb->jid, pcb->path_script);
+
+    sem_post(&sem_jobs_en_new);
 
     return jid;
 }

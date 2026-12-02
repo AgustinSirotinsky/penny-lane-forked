@@ -18,7 +18,13 @@ int main(int argc, char* argv[]) {
     char* log_level = config_get_string_value(config, "LOG_LEVEL");
     t_log* logger = iniciar_core_logger(id_core, log_level);
 
-    log_debug(logger, "Iniciando Core ID %s con archivo de configuración %s...", id_core, path_config);
+    uint32_t tam_pagina = 64;
+    if (config_has_property(config, "TAM_PAGINA")) {
+        tam_pagina = (uint32_t)config_get_int_value(config, "TAM_PAGINA");
+    }
+    core_set_tam_pagina(tam_pagina);
+
+    log_debug(logger, "Iniciando Core ID %s (TAM_PAGINA: %u) con config %s...", id_core, tam_pagina, path_config);
 
     int socket_planificador = conectar_a_planificador(config, logger);
     if (socket_planificador == -1) {
@@ -27,6 +33,7 @@ int main(int argc, char* argv[]) {
         log_destroy(logger);
         return EXIT_FAILURE;
     }
+    core_set_socket_planificador(socket_planificador);
 
     int socket_placa = conectar_a_placa(config, logger);
 
@@ -61,7 +68,12 @@ int main(int argc, char* argv[]) {
                                                                           socket_placa,
                                                                           logger);
 
-                enviar_desalojo_job(socket_planificador, contexto, motivo);
+                if (motivo == MOTIVO_PAGE_FAULT) {
+                    uint32_t pag_fallida = core_get_ultima_pagina_fallida();
+                    enviar_desalojo_job_con_parametro(socket_planificador, contexto, motivo, pag_fallida);
+                } else if (motivo != MOTIVO_SYSCALL) {
+                    enviar_desalojo_job(socket_planificador, contexto, motivo);
+                }
                 contexto_destroy(contexto);
                 break;
             }

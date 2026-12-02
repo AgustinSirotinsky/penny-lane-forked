@@ -64,6 +64,9 @@ t_fs_resultado fs_cargar(t_filesystem* fs, const char* nombre, uint32_t max_byte
 // Elimina el checkpoint y libera sus bloques en la FAT
 t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre);
 
+// Recuperación al iniciar: recorre el journal y re-aplica los asientos con COMMIT sin APPLIED
+bool fs_recuperar(t_filesystem* fs);
+
 // Lista con copias de las entradas ocupadas del directorio
 t_list* fs_listar_directorio(t_filesystem* fs);
 
