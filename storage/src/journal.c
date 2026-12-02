@@ -20,6 +20,26 @@ static pthread_mutex_t mutex_journal = PTHREAD_MUTEX_INITIALIZER;
 // ID incremental de asientos (único dentro de la ejecución, arranca en 1).
 static uint32_t siguiente_id = 1;
 static pthread_mutex_t mutex_id = PTHREAD_MUTEX_INITIALIZER;
+
+// Devuelve el mayor ID de asiento ya registrado en el journal (0 si no existe),
+// para que los IDs sigan siendo únicos entre ejecuciones.
+static uint32_t mayor_id_en_journal(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (f == NULL) return 0;
+
+    uint32_t mayor = 0;
+    char* linea = NULL;
+    size_t capacidad = 0;
+    while (getline(&linea, &capacidad, f) != -1) {
+        uint32_t id;
+        if (sscanf(linea, "RECORD_STARTED: %u", &id) == 1 && id > mayor) {
+            mayor = id;
+        }
+    }
+    free(linea);
+    fclose(f);
+    return mayor;
+}
  
 bool journal_iniciar(uint32_t tam_bloque, t_config* config, t_log* logger) {
     journal_logger = logger;
@@ -29,6 +49,9 @@ bool journal_iniciar(uint32_t tam_bloque, t_config* config, t_log* logger) {
     char* path_storage = config_get_string_value(config, "PATH_STORAGE");
     bool termina_en_barra = string_ends_with(path_storage, "/");
     journal_path = string_from_format("%s%sjournal.log", path_storage, termina_en_barra ? "" : "/");
+
+    // Los IDs continúan desde el mayor ya registrado en el journal
+    siguiente_id = mayor_id_en_journal(journal_path) + 1;
  
     // Escritura secuencial: abrimos en modo append de texto.
     journal_file = fopen(journal_path, "a");
