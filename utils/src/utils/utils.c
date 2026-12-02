@@ -906,13 +906,13 @@ bool deserializar_storage_respuesta_guardar(const void* stream, uint32_t size, i
     uint32_t offset = 0;
     return leer_campo_int32(stream, size, &offset, status);
 }
-// Planificador -> Storage: [nombre (string)]
-void enviar_storage_eliminar_checkpoint(int socket, const char* nombre) {
+// Pedido Planificador -> Storage que solo lleva el nombre del checkpoint (Eliminar / Cargar): [nombre (string)]
+static void enviar_pedido_nombre(int socket, op_code codigo, const char* nombre) {
     t_buffer buffer = { .size = 0, .stream = NULL };
     buffer_empaquetar_string(&buffer, nombre);
 
     t_paquete paquete = {
-        .codigo_operacion = STORAGE_ELIMINAR_CHECKPOINT,
+        .codigo_operacion = codigo,
         .buffer = &buffer
     };
     enviar_paquete(&paquete, socket);
@@ -920,7 +920,7 @@ void enviar_storage_eliminar_checkpoint(int socket, const char* nombre) {
 }
 
 // nombre se devuelve con malloc
-bool deserializar_storage_eliminar_checkpoint(const void* stream, uint32_t size, char** nombre) {
+static bool deserializar_pedido_nombre(const void* stream, uint32_t size, char** nombre) {
     if (nombre == NULL) return false;
     *nombre = NULL;
 
@@ -935,6 +935,13 @@ bool deserializar_storage_eliminar_checkpoint(const void* stream, uint32_t size,
     return true;
 }
 
+void enviar_storage_eliminar_checkpoint(int socket, const char* nombre) {
+    enviar_pedido_nombre(socket, STORAGE_ELIMINAR_CHECKPOINT, nombre);
+}
+
+bool deserializar_storage_eliminar_checkpoint(const void* stream, uint32_t size, char** nombre) {
+    return deserializar_pedido_nombre(stream, size, nombre);
+}
 // Storage -> Planificador: status (t_storage_eliminar_status)
 void enviar_storage_respuesta_eliminar(int socket, int32_t status) {
     t_paquete* paquete = malloc(sizeof(t_paquete));
@@ -952,6 +959,42 @@ void enviar_storage_respuesta_eliminar(int socket, int32_t status) {
 bool deserializar_storage_respuesta_eliminar(const void* stream, uint32_t size, int32_t* status) {
     uint32_t offset = 0;
     return leer_campo_int32(stream, size, &offset, status);
+}
+void enviar_storage_cargar_checkpoint(int socket, const char* nombre) {
+    enviar_pedido_nombre(socket, STORAGE_CARGAR_CHECKPOINT, nombre);
+}
+
+bool deserializar_storage_cargar_checkpoint(const void* stream, uint32_t size, char** nombre) {
+    return deserializar_pedido_nombre(stream, size, nombre);
+}
+
+// Storage -> Planificador: [status (int32)] [tamanio (uint32)] [contenido (tamanio bytes)]
+// Si status no es STORAGE_OK, tamanio es 0 y no hay contenido
+void enviar_storage_respuesta_cargar(int socket, int32_t status, const void* contenido, uint32_t tamanio) {
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_int32(&buffer, status);
+    buffer_empaquetar_uint32(&buffer, tamanio);
+    buffer_empaquetar_bytes(&buffer, contenido, tamanio);
+
+    t_paquete paquete = {
+        .codigo_operacion = STORAGE_RESPUESTA_CARGAR,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, socket);
+    free(buffer.stream);
+}
+
+// contenido se devuelve con malloc
+bool deserializar_storage_respuesta_cargar(const void* stream, uint32_t size, int32_t* status, void** contenido, uint32_t* tamanio) {
+    if (status == NULL || contenido == NULL || tamanio == NULL) return false;
+    *contenido = NULL;
+
+    uint32_t offset = 0;
+    // El contenido tiene que ocupar exactamente lo que queda del buffer
+    return buffer_desempaquetar_int32(stream, size, &offset, status)
+        && buffer_desempaquetar_uint32(stream, size, &offset, tamanio)
+        && offset + *tamanio == size
+        && buffer_desempaquetar_bytes_alloc(stream, size, &offset, contenido, *tamanio);
 }
 
 void enviar_syscall_bloqueante(int socket_planificador,
