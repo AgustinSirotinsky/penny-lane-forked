@@ -32,6 +32,22 @@ typedef enum {
     CREACION_JOB,
     FETCH_INSTRUCCION,
     RESPUESTA_INSTRUCCION,
+    INTERRUPCION,
+    CREACION_JOB
+
+    //  Placa <-> Planificador / Core 
+    FETCH_INSTRUCCION,
+    RESPUESTA_INSTRUCCION,
+    CREACION_JOB,
+    PLACA_CARGA_PAGINA,
+    PLACA_DESLOCKEO_PAGINAS,
+    PLACA_FINALIZAR_JOB,
+    
+    // Storage <-> Planificador 
+    STORAGE_GUARDAR_CHECKPOINT,
+    STORAGE_CARGAR_CHECKPOINT,
+    STORAGE_ELIMINAR_CHECKPOINT
+
 
     // Interfaz Placa-Core / Placa-Planificador (Memoria y Paginación)
     PLACA_ASIGNAR_ESPACIO,
@@ -96,6 +112,12 @@ typedef enum {
     STORAGE,
     CORE
 } t_modulo;
+
+// Estrcutura utilitaria para rangos de direcciones físicas que el Core le traduce al Planificador
+typedef struct __attribute__((packed)) {
+    uint32_t direccion_fisica;
+    uint32_t tamanio;
+} t_rango_direccion_fisica;
 
 // --- Serialización ---
 typedef struct {

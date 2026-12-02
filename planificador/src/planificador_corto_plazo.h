@@ -46,4 +46,8 @@ bool    planificador_notificar_creacion_job_placa(uint32_t jid, const char* path
 // Despacho y atención de retorno del Core
 void* rutina_atencion_core(void* arg);
 
+//Para algoritmo HRRN
+t_pcb*  seleccionar_siguiente_job_ready(void);
+void    actualizar_estimacion_hrrn(t_pcb* pcb, double rafaga_real);
+
 #endif /* PLANIFICADOR_CORTO_PLAZO_H_ */

@@ -68,6 +68,8 @@ typedef struct {
     int64_t tiempo_creacion;
     int64_t tiempo_fin;
     int64_t tiempo_espera_new_total;
+    uint32_t memoria_dinamica_actual;
+    uint32_t max_memoria_dinamica;
     uint32_t cant_syscalls;
     uint32_t cant_page_faults;
     uint32_t transiciones_ready_exec;
