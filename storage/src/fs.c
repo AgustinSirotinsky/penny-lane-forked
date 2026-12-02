@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "journal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -494,39 +495,27 @@ static t_fs_resultado buscar_bloques_libres(t_filesystem* fs, uint32_t cantidad,
     return encontrados == cantidad ? FS_OK : FS_ERROR_SIN_ESPACIO;
 }
 
-// Escribe el contenido en los bloques dados, rellenando con ceros el último
-static bool escribir_datos(t_filesystem* fs, const char* nombre, const void* contenido,
-                           uint32_t tamanio, uint32_t* bloques, uint32_t cantidad) {
-    uint8_t* buffer = malloc(fs->tam_bloque);
-    if (buffer == NULL) return false;
-
-    bool ok = true;
-    for (uint32_t i = 0; i < cantidad && ok; i++) {
-        size_t offset   = (size_t) i * fs->tam_bloque;
-        size_t restante = tamanio - offset;
-        size_t a_copiar = restante < fs->tam_bloque ? restante : fs->tam_bloque;
-
-        memset(buffer, 0, fs->tam_bloque);
-        memcpy(buffer, (const uint8_t*) contenido + offset, a_copiar);
-        ok = bloque_escribir(fs, nombre, bloques[i], buffer);
-    }
-    free(buffer);
-    return ok;
-}
-
-// Enlaza los bloques en la FAT en el orden dado, el último queda como fin de cadena
-static bool enlazar_cadena(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
-    for (uint32_t i = 0; i < cantidad; i++) {
-        uint32_t siguiente = (i + 1 < cantidad) ? bloques[i + 1] : FS_BLOQUE_EOF;
-        if (!fat_escribir(fs, bloques[i], siguiente)) return false;
-    }
-    return true;
-}
-
-// Marca los bloques dados como libres en la FAT
-static bool liberar_bloques(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
-    for (uint32_t i = 0; i < cantidad; i++) {
-        if (!fat_escribir(fs, bloques[i], FS_BLOQUE_LIBRE)) return false;
+// Aplica efectivamente al volumen todas las modificaciones de un asiento.
+// Idempotente: cada op escribe el valor final, re-aplicar no altera el resultado.
+static bool asiento_aplicar(t_filesystem* fs, t_asiento* asiento) {
+    for (int i = 0; i < list_size(asiento->modificaciones); i++) {
+        t_modificacion* m = list_get(asiento->modificaciones, i);
+        bool ok;
+        switch (m->tipo) {
+            case OP_FAT:
+                ok = fat_escribir(fs, m->indice, m->valor_fat);
+                break;
+            case OP_WRITE:
+                ok = bloque_escribir(fs, m->nombre, m->indice, m->contenido);
+                break;
+            case OP_DIR:
+                ok = directorio_escribir(fs, m->indice, &m->entrada);
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok) return false;
     }
     return true;
 }
@@ -534,10 +523,10 @@ static bool liberar_bloques(t_filesystem* fs, uint32_t* bloques, uint32_t cantid
 static t_fs_resultado guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio) {
     uint32_t indice, indice_libre;
     t_entrada_directorio entrada;
-
+ 
     t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
     if (busqueda == BUSQUEDA_ERROR) return FS_ERROR_IO;
-
+ 
     if (busqueda == BUSQUEDA_NO_ENCONTRADA) {
         if (indice_libre == SIN_ENTRADA_LIBRE) {
             log_error(fs->logger, "## ERROR - Directorio lleno al intentar guardar: %s", nombre);
@@ -546,23 +535,23 @@ static t_fs_resultado guardar(t_filesystem* fs, const char* nombre, const void* 
         indice = indice_libre;
         memset(&entrada, 0, sizeof(entrada));
     }
-
+ 
     uint32_t n_viejo = (busqueda == BUSQUEDA_ENCONTRADA) ? bloques_necesarios(fs, entrada.tamanio) : 0;
     uint32_t n_nuevo = bloques_necesarios(fs, tamanio);
-
+ 
     uint32_t* viejos = leer_cadena(fs, entrada.bloque_inicial, n_viejo);
     if (viejos == NULL) return FS_ERROR_IO;
-
+ 
     uint32_t* nuevos = malloc(sizeof(uint32_t) * (n_nuevo > 0 ? n_nuevo : 1));
     if (nuevos == NULL) {
         free(viejos);
         return FS_ERROR_IO;
     }
-
+ 
     // Se reutilizan los bloques que el checkpoint ya tenía
     uint32_t reutilizados = n_viejo < n_nuevo ? n_viejo : n_nuevo;
     memcpy(nuevos, viejos, sizeof(uint32_t) * reutilizados);
-
+ 
     // Antes de modificar nada se buscan los bloques que faltan: si no hay espacio el volumen queda intacto
     if (n_nuevo > reutilizados) {
         t_fs_resultado r = buscar_bloques_libres(fs, n_nuevo - reutilizados, nuevos + reutilizados);
@@ -575,20 +564,52 @@ static t_fs_resultado guardar(t_filesystem* fs, const char* nombre, const void* 
             return r;
         }
     }
-
-    bool ok = escribir_datos(fs, nombre, contenido, tamanio, nuevos, n_nuevo)
-           && enlazar_cadena(fs, nuevos, n_nuevo)
-           && liberar_bloques(fs, viejos + reutilizados, n_viejo - reutilizados);
-
+ 
+    // Journaling: primero se arma el asiento con todas las modificaciones,
+    // se escribe al journal + COMMIT, y recién después se aplican al FS.
+    t_asiento* asiento = asiento_crear();
+    bool ok = asiento != NULL;
+ 
+    // OP_WRITE: contenido de cada bloque del checkpoint (relleno con ceros el último).
+    uint8_t* buffer = ok ? malloc(fs->tam_bloque) : NULL;
+    ok = ok && buffer != NULL;
+    for (uint32_t i = 0; ok && i < n_nuevo; i++) {
+        size_t offset   = (size_t) i * fs->tam_bloque;
+        size_t restante = tamanio - offset;
+        size_t a_copiar = restante < fs->tam_bloque ? restante : fs->tam_bloque;
+        memset(buffer, 0, fs->tam_bloque);
+        memcpy(buffer, (const uint8_t*) contenido + offset, a_copiar);
+        asiento_agregar_write(asiento, nuevos[i], nombre, buffer);
+    }
+    free(buffer);
+ 
+    // OP_FAT: enlace de la cadena nueva (último bloque como fin de cadena).
+    for (uint32_t i = 0; ok && i < n_nuevo; i++) {
+        uint32_t siguiente = (i + 1 < n_nuevo) ? nuevos[i + 1] : FS_BLOQUE_EOF;
+        asiento_agregar_fat(asiento, nuevos[i], siguiente);
+    }
+    // OP_FAT: liberación de los bloques viejos que dejan de usarse.
+    for (uint32_t i = reutilizados; ok && i < n_viejo; i++) {
+        asiento_agregar_fat(asiento, viejos[i], FS_BLOQUE_LIBRE);
+    }
+ 
+    // OP_DIR: entrada del directorio actualizada.
     if (ok) {
         entrada.estado = FS_ENTRADA_OCUPADA;
         memset(entrada.nombre, 0, FS_NOMBRE_LEN);
         memcpy(entrada.nombre, nombre, strlen(nombre));
         entrada.tamanio        = tamanio;
         entrada.bloque_inicial = (n_nuevo > 0) ? nuevos[0] : FS_SIN_BLOQUES;
-        ok = directorio_escribir(fs, indice, &entrada);
+        asiento_agregar_dir(asiento, indice, &entrada);
     }
-
+ 
+    // Paso 1: journal + COMMIT. Paso 2: aplicar al FS + APPLIED.
+    ok = ok
+      && journal_escribir_asiento(asiento)
+      && asiento_aplicar(fs, asiento)
+      && journal_marcar_applied(asiento);
+ 
+    asiento_destroy(asiento);
     free(viejos);
     free(nuevos);
     return ok ? FS_OK : FS_ERROR_IO;
@@ -638,24 +659,40 @@ static t_fs_resultado cargar(t_filesystem* fs, const char* nombre, uint32_t max_
 static t_fs_resultado eliminar(t_filesystem* fs, const char* nombre, uint32_t* tamanio) {
     uint32_t indice, indice_libre;
     t_entrada_directorio entrada;
-
+ 
     t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
     if (busqueda == BUSQUEDA_ERROR)         return FS_ERROR_IO;
     if (busqueda == BUSQUEDA_NO_ENCONTRADA) return FS_ERROR_NO_EXISTE;
-
+ 
     uint32_t n = bloques_necesarios(fs, entrada.tamanio);
     uint32_t* bloques = leer_cadena(fs, entrada.bloque_inicial, n);
     if (bloques == NULL) return FS_ERROR_IO;
-
-    bool ok = liberar_bloques(fs, bloques, n);
-    free(bloques);
-
+ 
+    // Journaling: se arma el asiento (liberar cadena en FAT + marcar entrada de
+    // directorio libre), se escribe al journal + COMMIT y recién se aplica al FS.
+    t_asiento* asiento = asiento_crear();
+    bool ok = asiento != NULL;
+ 
+    // OP_FAT: cada bloque de la cadena se marca como libre.
+    for (uint32_t i = 0; ok && i < n; i++) {
+        asiento_agregar_fat(asiento, bloques[i], FS_BLOQUE_LIBRE);
+    }
+ 
+    // OP_DIR: la entrada del directorio queda libre.
     if (ok) {
         t_entrada_directorio libre;
         memset(&libre, 0, sizeof(libre));  // estado = FS_ENTRADA_LIBRE
-        ok = directorio_escribir(fs, indice, &libre);
+        asiento_agregar_dir(asiento, indice, &libre);
     }
-
+ 
+    ok = ok
+      && journal_escribir_asiento(asiento)
+      && asiento_aplicar(fs, asiento)
+      && journal_marcar_applied(asiento);
+ 
+    asiento_destroy(asiento);
+    free(bloques);
+ 
     *tamanio = entrada.tamanio;
     return ok ? FS_OK : FS_ERROR_IO;
 }
