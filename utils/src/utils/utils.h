@@ -66,7 +66,8 @@ typedef enum {
     SYSCALL_RESPUESTA,
 
     // Respuestas Storage -> Planificador
-    STORAGE_RESPUESTA_GUARDAR
+    STORAGE_RESPUESTA_GUARDAR,
+    STORAGE_RESPUESTA_ELIMINAR
 } op_code;
 
 // Estructura utilitaria para rangos de direcciones físicas traducidas
@@ -199,11 +200,23 @@ bool    deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, 
 void    enviar_placa_respuesta_deslockeo(int socket, int32_t status);
 bool    deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status);
 
+// Resultado de eliminar un checkpoint que el Storage devuelve al Planificador
+typedef enum {
+    STORAGE_ELIMINAR_OK        = 0,  // se liberó el checkpoint
+    STORAGE_ELIMINAR_NO_EXISTE = 1,  // el checkpoint no existía (NO finalizar el Job)
+    STORAGE_ELIMINAR_ERROR     = 2   // error de I/O en el volumen
+} t_storage_eliminar_status;
+
 // --- Protocolo Storage ---
 void    enviar_storage_guardar_checkpoint(int socket, const char* nombre, const void* contenido, uint32_t tamanio);
 bool    deserializar_storage_guardar_checkpoint(const void* stream, uint32_t size, char** nombre, void** contenido, uint32_t* tamanio);
 void    enviar_storage_respuesta_guardar(int socket, int32_t status);
 bool    deserializar_storage_respuesta_guardar(const void* stream, uint32_t size, int32_t* status);
+
+void    enviar_storage_eliminar_checkpoint(int socket, const char* nombre);
+bool    deserializar_storage_eliminar_checkpoint(const void* stream, uint32_t size, char** nombre);
+void    enviar_storage_respuesta_eliminar(int socket, int32_t status);
+bool    deserializar_storage_respuesta_eliminar(const void* stream, uint32_t size, int32_t* status);
 
 void    enviar_placa_finalizar_job(int socket, uint32_t jid);
 bool    deserializar_placa_finalizar_job(const void* stream, uint32_t size, uint32_t* jid);

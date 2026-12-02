@@ -906,6 +906,54 @@ bool deserializar_storage_respuesta_guardar(const void* stream, uint32_t size, i
     uint32_t offset = 0;
     return leer_campo_int32(stream, size, &offset, status);
 }
+// Planificador -> Storage: [nombre (string)]
+void enviar_storage_eliminar_checkpoint(int socket, const char* nombre) {
+    t_buffer buffer = { .size = 0, .stream = NULL };
+    buffer_empaquetar_string(&buffer, nombre);
+
+    t_paquete paquete = {
+        .codigo_operacion = STORAGE_ELIMINAR_CHECKPOINT,
+        .buffer = &buffer
+    };
+    enviar_paquete(&paquete, socket);
+    free(buffer.stream);
+}
+
+// nombre se devuelve con malloc
+bool deserializar_storage_eliminar_checkpoint(const void* stream, uint32_t size, char** nombre) {
+    if (nombre == NULL) return false;
+    *nombre = NULL;
+
+    uint32_t offset = 0;
+    if (!buffer_desempaquetar_string(stream, size, &offset, nombre)) return false;
+    // El nombre tiene que ocupar exactamente todo el buffer
+    if (offset != size) {
+        free(*nombre);
+        *nombre = NULL;
+        return false;
+    }
+    return true;
+}
+
+// Storage -> Planificador: status (t_storage_eliminar_status)
+void enviar_storage_respuesta_eliminar(int socket, int32_t status) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = STORAGE_RESPUESTA_ELIMINAR;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(int32_t);
+    paquete->buffer->stream = malloc(sizeof(int32_t));
+
+    memcpy(paquete->buffer->stream, &status, sizeof(int32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_storage_respuesta_eliminar(const void* stream, uint32_t size, int32_t* status) {
+    uint32_t offset = 0;
+    return leer_campo_int32(stream, size, &offset, status);
+}
+
 void enviar_syscall_bloqueante(int socket_planificador,
                                t_syscall_tipo tipo,
                                const t_contexto_ejecucion* contexto,
