@@ -30,6 +30,10 @@ typedef struct {
 typedef struct {
     uint32_t id;
     t_list*  modificaciones;          // lista de t_modificacion*
+        // Solo para recuperación (journal_leer_asientos)
+    bool     commit;                  // tiene marca RECORD_COMMITED
+    bool     applied;                 // tiene marca RECORD_APPLIED
+    bool     corrupto;                // alguna modificación no se pudo interpretar
 } t_asiento;
 
 // Monta el journal: abre (append) el archivo de texto dentro de PATH_STORAGE y
@@ -52,5 +56,8 @@ bool journal_escribir_asiento(t_asiento* a);
 // Marca el asiento como aplicado (RECORD_APPLIED). Se llama después de aplicar
 // efectivamente las modificaciones al filesystem.
 bool journal_marcar_applied(t_asiento* a);
-
+// Recuperación: lee el journal completo y devuelve sus asientos en orden
+// cronológico (lista de t_asiento*), con sus marcas commit/applied.
+// Se llama después de journal_iniciar.
+t_list* journal_leer_asientos(void);
 #endif

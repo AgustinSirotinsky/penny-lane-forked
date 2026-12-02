@@ -321,6 +321,8 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
             fs_destroy(fs);
             return NULL;
         }
+	        // Sin buffer de stdio: cada escritura llega al kernel en el momento (sobrevive a un kill -9)
+        setvbuf(fs->archivo, NULL, _IONBF, 0);
         if (!superbloque_coincide_con_config(fs)) {
             fs_destroy(fs);
             return NULL;
@@ -708,7 +710,6 @@ t_fs_resultado fs_guardar(t_filesystem* fs, const char* nombre, const void* cont
 
     pthread_mutex_lock(&mutex_fs);
     t_fs_resultado resultado = guardar(fs, nombre, contenido, tamanio);
-    fflush(fs->archivo);
     pthread_mutex_unlock(&mutex_fs);
 
     if (resultado == FS_OK) {
@@ -747,7 +748,6 @@ t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre) {
     uint32_t tamanio = 0;
     pthread_mutex_lock(&mutex_fs);
     t_fs_resultado resultado = eliminar(fs, nombre, &tamanio);
-    fflush(fs->archivo);
     pthread_mutex_unlock(&mutex_fs);
 
     if (resultado == FS_OK) {
@@ -757,7 +757,40 @@ t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre) {
     }
     return resultado;
 }
+bool fs_recuperar(t_filesystem* fs) {
+    t_list* asientos = journal_leer_asientos();
+    bool ok = true;
 
+    pthread_mutex_lock(&mutex_fs);
+    for (int i = 0; ok && i < list_size(asientos); i++) {
+        t_asiento* a = list_get(asientos, i);
+
+        // Sin commit, o con commit y applied: se descarta
+        if (!a->commit || a->applied) {
+            log_info(fs->logger, "## Recuperación - Asiento: %u - DESCARTADO", a->id);
+            continue;
+        }
+        if (a->corrupto) {
+            log_error(fs->logger, "fs: el asiento %u tiene COMMIT pero no se pudo interpretar, no se re-aplica", a->id);
+            log_info(fs->logger, "## Recuperación - Asiento: %u - DESCARTADO", a->id);
+            continue;
+        }
+        // Con commit y sin applied: se re-aplica completo (idempotente)
+        ok = asiento_aplicar(fs, a) && journal_marcar_applied(a);
+        if (ok) {
+            log_info(fs->logger, "## Recuperación - Asiento: %u - APLICADO", a->id);
+        } else {
+            log_error(fs->logger, "fs: no se pudo re-aplicar el asiento %u", a->id);
+        }
+    }
+    pthread_mutex_unlock(&mutex_fs);
+
+    for (int i = 0; i < list_size(asientos); i++) {
+        asiento_destroy(list_get(asientos, i));
+    }
+    list_destroy(asientos);
+    return ok;
+}
 t_list* fs_listar_directorio(t_filesystem* fs) {
     t_list* entradas = list_create();
 

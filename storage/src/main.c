@@ -37,6 +37,16 @@ int main(int argc, char* argv[]) {
         log_destroy(storage_logger);
         return EXIT_FAILURE;
     }
+
+        // Recuperación ante fallas: re-aplica los asientos con COMMIT sin APPLIED
+    if (!fs_recuperar(storage_fs)) {
+        log_error(storage_logger, "No se pudo recuperar el filesystem desde el journal");
+        journal_destroy();
+        fs_destroy(storage_fs);
+        config_destroy(storage_config);
+        log_destroy(storage_logger);
+        return EXIT_FAILURE;
+    }
  
     int socket_servidor = iniciar_servidor_storage(storage_config, storage_logger);
     if (socket_servidor <= 0) {
