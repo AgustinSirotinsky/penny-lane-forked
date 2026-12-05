@@ -466,28 +466,38 @@ static bool ejecutar_report(uint32_t jid,
         return false;
     }
 
+    char* hex_reporte = malloc((size_t)tamanio * 2 + 1);
+    if (hex_reporte == NULL) {
+        log_error(planificador_logger, "Sin memoria para formatear REPORT del Job %u", jid);
+        free(datos);
+        return false;
+    }
+    for (uint32_t i = 0; i < tamanio; i++) {
+        snprintf(hex_reporte + (i * 2), 3, "%02X", ((const unsigned char*)datos)[i]);
+    }
+    hex_reporte[tamanio * 2] = '\0';
+
     const char* path = config_get_string_value(planificador_config, "PATH_REPORTES");
     FILE* archivo = fopen(path, "a");
     if (archivo == NULL) {
         log_error(planificador_logger, "No se pudo abrir archivo de reportes: %s", path);
+        free(hex_reporte);
         free(datos);
         return false;
     }
 
-    bool ok = fprintf(archivo, "JID %u: ", jid) >= 0;
-    for (uint32_t i = 0; i < tamanio && ok; i++) {
-        ok = fprintf(archivo, "%02X", ((const unsigned char*)datos)[i]) >= 0;
-    }
-    if (ok) ok = fputc('\n', archivo) != EOF;
-    if (fclose(archivo) != 0) ok = false;
-    free(datos);
+    bool ok = fprintf(archivo, "JID %u: %s\n", jid, hex_reporte) >= 0;
+        if (fclose(archivo) != 0) ok = false;
 
-    if (ok) {
-        log_info(planificador_logger, "## JID: %u - REPORT - Tamaño: %u completado", jid, tamanio);
-    } else {
-        log_error(planificador_logger, "Error al escribir reporte del Job %u", jid);
-    }
-    return ok;
+        if (ok) {
+            log_info(planificador_logger, "## (%u) - Reporte Logger: %s", jid, hex_reporte);
+        } else {
+            log_error(planificador_logger, "Error al escribir reporte del Job %u", jid);
+        }
+
+        free(hex_reporte);
+        free(datos);
+        return ok;
 }
 
 bool planificador_notificar_creacion_job_placa(uint32_t jid, const char* path_script) {
@@ -718,7 +728,6 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             sem_post(&sem_multiprogramacion);
 
             int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
-
 
             log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
             log_info(planificador_logger, 
