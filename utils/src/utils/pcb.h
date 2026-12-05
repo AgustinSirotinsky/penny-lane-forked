@@ -73,7 +73,6 @@ typedef struct {
     uint32_t cant_syscalls;
     uint32_t cant_page_faults;
     uint32_t transiciones_ready_exec;
-    uint32_t max_memoria_dinamica;
 } t_pcb;
 
 // Verificaciones estáticas de tamaño binario en tiempo de compilación
