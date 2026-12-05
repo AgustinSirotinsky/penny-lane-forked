@@ -890,7 +890,7 @@ void* ciclo_planificador_corto_plazo(void* arg) {
 
         // c. Extraer con exclusión mutua el primer PCB de cola_ready (FIFO)
         pthread_mutex_lock(&mutex_cola_ready);
-        t_pcb* pcb = (t_pcb*) queue_pop(cola_ready);
+        t_pcb* pcb = seleccionar_siguiente_job_ready();
         pthread_mutex_unlock(&mutex_cola_ready);
 
         if (pcb == NULL) {
@@ -1214,6 +1214,7 @@ void* rutina_atencion_core(void* arg) {
             int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
             int64_t rafaga = tiempo_actual_ms - pcb->tiempo_inicio_ejecucion;
             pcb->rafaga_anterior = rafaga;
+            actualizar_estimacion_hrrn(pcb, (double)rafaga);
 
             // 4. Procesamiento de Fin de Job (Motivo EXIT):
             if (motivo == MOTIVO_EXIT) {

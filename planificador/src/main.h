@@ -24,6 +24,7 @@ extern char* LOG_LEVEL;
 extern char* ALGORITMO_PLANIFICACION;
 extern int GRADO_MULTIPROGRAMACION;
 extern double ESTIMACION_INICIAL;
+extern double HRRN_ALFA;
 
 // Sockets a otros módulos (se usan en checkpoints siguientes)
 extern int socket_placa;

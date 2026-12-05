@@ -1,0 +1,4752 @@
+==> utils/src/utils/hello.c <==
+#include <utils/hello.h>
+
+void saludar(char* quien) {
+    printf("Hola desde %s!!\n", quien);
+}
+
+==> utils/src/utils/hello.h <==
+#ifndef UTILS_HELLO_H_
+#define UTILS_HELLO_H_
+
+#include <stdlib.h>
+#include <stdio.h>
+
+/**
+* @brief Imprime un saludo por consola
+* @param quien Módulo desde donde se llama a la función
+* @return No devuelve nada
+*/
+void saludar(char* quien);
+
+#endif
+
+==> utils/src/utils/pcb.c <==
+#include "pcb.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+t_pcb* pcb_create(uint32_t jid, const char* path_script, double estimacion_inicial) {
+    t_pcb* pcb = malloc(sizeof(t_pcb));
+    if (pcb == NULL) {
+        return NULL;
+    }
+
+    memset(pcb, 0, sizeof(t_pcb));
+
+    pcb->jid = jid;
+    pcb->estado = ESTADO_NEW;
+
+    if (path_script != NULL) {
+        pcb->path_script = strdup(path_script);
+        if (pcb->path_script == NULL) {
+            free(pcb);
+            return NULL;
+        }
+    } else {
+        pcb->path_script = NULL;
+    }
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    pcb->tiempo_creacion = ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
+
+    pcb->estimacion_rafaga = estimacion_inicial;
+
+    return pcb;
+}
+
+void pcb_destroy(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    if (pcb->path_script != NULL) {
+        free(pcb->path_script);
+        pcb->path_script = NULL;
+    }
+
+    free(pcb);
+}
+
+t_contexto_ejecucion* pcb_extraer_contexto(const t_pcb* pcb) {
+    if (pcb == NULL) {
+        return NULL;
+    }
+
+    t_contexto_ejecucion* contexto = malloc(sizeof(t_contexto_ejecucion));
+    if (contexto == NULL) {
+        return NULL;
+    }
+
+    contexto->jid = pcb->jid;
+    contexto->registros = pcb->registros;
+
+    return contexto;
+}
+
+void pcb_actualizar_contexto(t_pcb* pcb, const t_contexto_ejecucion* contexto) {
+    if (pcb == NULL || contexto == NULL) {
+        return;
+    }
+
+    pcb->registros = contexto->registros;
+}
+
+void contexto_destroy(t_contexto_ejecucion* contexto) {
+    if (contexto == NULL) {
+        return;
+    }
+
+    free(contexto);
+}
+
+void* serializar_contexto(const t_contexto_ejecucion* contexto, uint32_t* stream_size) {
+    if (contexto == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    uint32_t total_size = sizeof(uint32_t) + sizeof(t_registros_core);
+    void* stream = malloc(total_size);
+    if (stream == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    memcpy(stream, &(contexto->jid), sizeof(uint32_t));
+    memcpy((char*)stream + sizeof(uint32_t), &(contexto->registros), sizeof(t_registros_core));
+
+    if (stream_size != NULL) {
+        *stream_size = total_size;
+    }
+
+    return stream;
+}
+
+t_contexto_ejecucion* deserializar_contexto(const void* stream) {
+    if (stream == NULL) {
+        return NULL;
+    }
+
+    t_contexto_ejecucion* contexto = malloc(sizeof(t_contexto_ejecucion));
+    if (contexto == NULL) {
+        return NULL;
+    }
+
+    memcpy(&(contexto->jid), stream, sizeof(uint32_t));
+    memcpy(&(contexto->registros), (const char*)stream + sizeof(uint32_t), sizeof(t_registros_core));
+
+    return contexto;
+}
+
+void* serializar_desalojo(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t* stream_size) {
+    if (contexto == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    uint32_t total_size = sizeof(t_contexto_ejecucion) + sizeof(uint32_t);
+    void* stream = malloc(total_size);
+    if (stream == NULL) {
+        if (stream_size != NULL) {
+            *stream_size = 0;
+        }
+        return NULL;
+    }
+
+    memcpy(stream, contexto, sizeof(t_contexto_ejecucion));
+    uint32_t motivo_u32 = (uint32_t)motivo;
+    memcpy((char*)stream + sizeof(t_contexto_ejecucion), &motivo_u32, sizeof(uint32_t));
+
+    if (stream_size != NULL) {
+        *stream_size = total_size;
+    }
+
+    return stream;
+}
+
+t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desalojo* motivo) {
+    if (stream == NULL) {
+        return NULL;
+    }
+
+    t_contexto_ejecucion* contexto = malloc(sizeof(t_contexto_ejecucion));
+    if (contexto == NULL) {
+        return NULL;
+    }
+
+    memcpy(contexto, stream, sizeof(t_contexto_ejecucion));
+
+    if (motivo != NULL) {
+        uint32_t motivo_u32 = 0;
+        memcpy(&motivo_u32, (const char*)stream + sizeof(t_contexto_ejecucion), sizeof(uint32_t));
+        *motivo = (t_motivo_desalojo)motivo_u32;
+    }
+
+    return contexto;
+}
+
+==> utils/src/utils/pcb.h <==
+#ifndef UTILS_PCB_H_
+#define UTILS_PCB_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+
+/*
+ * Registros del Core (t_registros_core)
+ * Exactamente 14 registros de 32 bits (4 bytes cada uno, unsigned).
+ * Tamaño total: 14 * 4 = 56 bytes.
+ */
+typedef struct __attribute__((packed)) {
+    uint32_t pc;   // Program Counter
+    uint32_t p0;   // Dirección lógica
+    uint32_t p1;   // Dirección lógica
+    uint32_t p2;   // Dirección lógica
+    uint32_t p3;   // Dirección lógica
+    uint32_t p4;   // Dirección lógica
+    uint32_t p5;   // Dirección lógica
+    uint32_t ax;   // Registro numérico de propósito general
+    uint32_t bx;   // Registro numérico de propósito general
+    uint32_t cx;   // Registro numérico de propósito general
+    uint32_t dx;   // Registro numérico de propósito general
+    uint32_t e1;   // Operando de instrucción de entrenamiento
+    uint32_t e2;   // Operando de instrucción de entrenamiento
+    uint32_t e3;   // Operando de instrucción de entrenamiento
+} t_registros_core;
+
+/*
+ * Contexto de Ejecución (t_contexto_ejecucion)
+ * Estructura mínima que viaja por la red entre Planificador y Core.
+ * Ocupa exactamente 60 bytes en formato binario (4 bytes JID + 56 bytes Registros).
+ */
+typedef struct __attribute__((packed)) {
+    uint32_t jid;
+    t_registros_core registros;
+} t_contexto_ejecucion;
+
+/*
+ * Estados del Job
+ */
+typedef enum {
+    ESTADO_NEW,
+    ESTADO_READY,
+    ESTADO_EXEC,
+    ESTADO_BLOCKED,
+    ESTADO_EXIT
+} t_estado_job;
+
+/*
+ * Process Control Block (t_pcb)
+ * Estructura administrativa que reside en el Planificador.
+ */
+typedef struct {
+    uint32_t jid;
+    t_estado_job estado;
+    t_registros_core registros;
+    char* path_script;
+
+    // Métricas para Planificación Corto Plazo (HRRN / RR / FIFO)
+    int64_t tiempo_llegada_ready;
+    int64_t tiempo_espera_ready_total;
+    double estimacion_rafaga;
+    int64_t tiempo_inicio_ejecucion;
+    int64_t rafaga_anterior;
+
+    // Métricas y Estadísticas obligatorias al finalizar el Job
+    int64_t tiempo_creacion;
+    int64_t tiempo_fin;
+    int64_t tiempo_espera_new_total;
+    uint32_t memoria_dinamica_actual;
+    uint32_t max_memoria_dinamica;
+    uint32_t cant_syscalls;
+    uint32_t cant_page_faults;
+    uint32_t transiciones_ready_exec;
+    uint32_t max_memoria_dinamica;
+} t_pcb;
+
+// Verificaciones estáticas de tamaño binario en tiempo de compilación
+_Static_assert(sizeof(t_registros_core) == 56, "t_registros_core debe ocupar exactamente 56 bytes");
+_Static_assert(sizeof(t_contexto_ejecucion) == 60, "t_contexto_ejecucion debe ocupar exactamente 60 bytes");
+
+// --- Ciclo de Vida del PCB ---
+t_pcb* pcb_create(uint32_t jid, const char* path_script, double estimacion_inicial);
+void   pcb_destroy(t_pcb* pcb);
+
+// --- Funciones de Contexto y Conversión ---
+t_contexto_ejecucion* pcb_extraer_contexto(const t_pcb* pcb);
+void                  pcb_actualizar_contexto(t_pcb* pcb, const t_contexto_ejecucion* contexto);
+void                  contexto_destroy(t_contexto_ejecucion* contexto);
+
+// --- Serialización y Deserialización del Contexto de Ejecución ---
+void*                 serializar_contexto(const t_contexto_ejecucion* contexto, uint32_t* stream_size);
+t_contexto_ejecucion* deserializar_contexto(const void* stream);
+
+/*
+ * Motivos de Desalojo de un Job desde el Core
+ */
+typedef enum {
+    MOTIVO_EXIT,
+    MOTIVO_QUANTUM,
+    MOTIVO_PAGE_FAULT,
+    MOTIVO_SYSCALL
+} t_motivo_desalojo;
+
+// --- Serialización y Deserialización de Desalojo ---
+void*                 serializar_desalojo(const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo, uint32_t* stream_size);
+t_contexto_ejecucion* deserializar_desalojo(const void* stream, t_motivo_desalojo* motivo);
+
+#endif /* UTILS_PCB_H_ */
+
+==> utils/src/utils/utils.c <==
+#define _POSIX_C_SOURCE 200112L
+#define _GNU_SOURCE
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <utils/utils.h>
+#include <string.h>
+
+t_config* iniciar_config(char* archivo) {
+    t_config* nuevo_config = config_create(archivo);
+    if (nuevo_config == NULL) {
+        perror("Fallo al cargar el CONFIG");
+        exit(EXIT_FAILURE);
+    }
+    return nuevo_config;
+}
+
+int crear_conexion(char* ip, char* puerto, t_log* logger) {
+    struct addrinfo hints, *server_info = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (puerto == NULL || getaddrinfo(ip, puerto, &hints, &server_info) != 0 || server_info == NULL) {
+        log_error(logger, "Error al resolver la dirección (getaddrinfo) para IP %s, Puerto %s",
+                  ip ? ip : "NULL", puerto ? puerto : "NULL");
+        return -1;
+    }
+
+    int socket_cliente = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
+    if (socket_cliente == -1) {
+        log_error(logger, "Hubo un error al crear el socket");
+        freeaddrinfo(server_info);
+        return -1;
+    }
+
+    if (connect(socket_cliente, server_info->ai_addr, server_info->ai_addrlen) == -1) {
+        log_error(logger, "Hubo un error al conectarse al servidor %s:%s",
+                  ip ? ip : "NULL", puerto ? puerto : "NULL");
+        freeaddrinfo(server_info);
+        close(socket_cliente);
+        return -1;
+    }
+
+    freeaddrinfo(server_info);
+    return socket_cliente;
+}
+
+int iniciar_servidor(char* puerto, t_log* un_log, char* mensaje_server) {
+    int socket_servidor;
+    struct addrinfo hints, *servinfo = NULL;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    if (puerto == NULL || getaddrinfo(NULL, puerto, &hints, &servinfo) != 0 || servinfo == NULL) {
+        log_error(un_log, "Error al resolver la dirección local para puerto %s", puerto ? puerto : "NULL");
+        return -1;
+    }
+
+    socket_servidor = socket(servinfo->ai_family, servinfo->ai_socktype, servinfo->ai_protocol);
+    if (socket_servidor == -1) {
+        log_error(un_log, "Error al crear el socket de escucha del servidor");
+        freeaddrinfo(servinfo);
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    if (bind(socket_servidor, servinfo->ai_addr, servinfo->ai_addrlen) == -1) {
+        log_error(un_log, "Hay un fallo en el bind en el puerto %s", puerto ? puerto : "NULL");
+        freeaddrinfo(servinfo);
+        close(socket_servidor);
+        return -1;
+    }
+    listen(socket_servidor, SOMAXCONN);
+
+    freeaddrinfo(servinfo);
+    log_trace(un_log, "Server: %s", mensaje_server);
+    return socket_servidor;
+}
+
+int esperar_cliente(int socket_servidor, t_log* un_log, char* mensaje) {
+    int socket_cliente = accept(socket_servidor, NULL, NULL);
+    log_debug(un_log, "Se conecto un cliente! : %s", mensaje);
+    return socket_cliente;
+}
+
+void liberar_conexion(int socket_conexion) {
+    close(socket_conexion);
+}
+
+void enviar_handshake(int socket_conexion, t_modulo tipo) {
+    int32_t handshake = 1;
+    int32_t id_modulo = (int32_t) tipo;
+
+    if (send(socket_conexion, &handshake, sizeof(int32_t), 0) <= 0) {
+        return;
+    }
+
+    int32_t respuesta = -1;
+    if (recv(socket_conexion, &respuesta, sizeof(int32_t), MSG_WAITALL) <= 0) {
+        return;
+    }
+
+    if (respuesta == 0) {
+        send(socket_conexion, &id_modulo, sizeof(int32_t), 0);
+    }
+}
+
+int32_t handshake_servidor_id(int socket_conexion, int32_t id) {
+    int32_t handshake = 0;
+    int32_t resultOk = 0;
+    int32_t resultError = -1;
+
+    ssize_t bytes = recv(socket_conexion, &handshake, sizeof(int32_t), MSG_WAITALL);
+    if (bytes <= 0 || handshake != 1) {
+        send(socket_conexion, &resultError, sizeof(int32_t), 0);
+        return -1;
+    }
+    send(socket_conexion, &resultOk, sizeof(int32_t), 0);
+
+    bytes = recv(socket_conexion, &id, sizeof(int32_t), MSG_WAITALL);
+    if (bytes <= 0) {
+        return -1;
+    }
+    return id;
+}
+
+void* serializar_paquete(t_paquete* paquete, int bytes) {
+    void* magic = malloc(bytes);
+    int desplazamiento = 0;
+
+    memcpy(magic + desplazamiento, &(paquete->codigo_operacion), sizeof(int));
+    desplazamiento += sizeof(int);
+    memcpy(magic + desplazamiento, &(paquete->buffer->size), sizeof(int));
+    desplazamiento += sizeof(int);
+    memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
+    desplazamiento += paquete->buffer->size;
+
+    return magic;
+}
+
+void crear_buffer(t_paquete* paquete) {
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 0;
+    paquete->buffer->stream = NULL;
+}
+
+t_paquete* crear_paquete(void) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PAQUETE;
+    crear_buffer(paquete);
+    return paquete;
+}
+
+void agregar_a_paquete(t_paquete* paquete, void* valor, int tamanio) {
+    paquete->buffer->stream = realloc(paquete->buffer->stream,
+                                      paquete->buffer->size + tamanio + sizeof(int));
+    memcpy(paquete->buffer->stream + paquete->buffer->size, &tamanio, sizeof(int));
+    memcpy(paquete->buffer->stream + paquete->buffer->size + sizeof(int), valor, tamanio);
+    paquete->buffer->size += tamanio + sizeof(int);
+}
+
+void enviar_paquete(t_paquete* paquete, int socket_cliente) {
+    int bytes = paquete->buffer->size + 2 * sizeof(int);
+    void* a_enviar = serializar_paquete(paquete, bytes);
+    send(socket_cliente, a_enviar, bytes, 0);
+    free(a_enviar);
+}
+
+void enviar_mensaje(char* mensaje, int socket_cliente) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = MENSAJE;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = strlen(mensaje) + 1;
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+    memcpy(paquete->buffer->stream, mensaje, paquete->buffer->size);
+
+    int bytes = paquete->buffer->size + 2 * sizeof(int);
+    void* a_enviar = serializar_paquete(paquete, bytes);
+    send(socket_cliente, a_enviar, bytes, 0);
+
+    free(a_enviar);
+    eliminar_paquete(paquete);
+}
+
+void eliminar_paquete(t_paquete* paquete) {
+    free(paquete->buffer->stream);
+    free(paquete->buffer);
+    free(paquete);
+}
+
+t_buffer* recibir_buffer(int socket_cliente) {
+    t_buffer* buffer = malloc(sizeof(t_buffer));
+
+    if (recv(socket_cliente, &(buffer->size), sizeof(int), MSG_WAITALL) > 0) {
+        if (buffer->size > 0) {
+            buffer->stream = malloc(buffer->size);
+            if (recv(socket_cliente, buffer->stream, buffer->size, MSG_WAITALL) <= 0) {
+                free(buffer->stream);
+                free(buffer);
+                return NULL;
+            }
+        } else {
+            buffer->stream = NULL;
+        }
+        return buffer;
+    }
+    free(buffer);
+    return NULL;
+}
+
+void eliminar_buffer(t_buffer* buffer) {
+    if (buffer) {
+        if (buffer->stream) free(buffer->stream);
+        free(buffer);
+    }
+}
+
+void enviar_despacho_job(int socket_core, const t_contexto_ejecucion* contexto) {
+    uint32_t tam = 0;
+    void* stream = serializar_contexto(contexto, &tam);
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = DESPACHO_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tam;
+    paquete->buffer->stream = stream;
+
+    enviar_paquete(paquete, socket_core);
+    eliminar_paquete(paquete);
+}
+
+void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo) {
+    uint32_t tam = 0;
+    void* stream = serializar_desalojo(contexto, motivo, &tam);
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = DESALOJO_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)tam;
+    paquete->buffer->stream = stream;
+
+    enviar_paquete(paquete, socket_planificador);
+    eliminar_paquete(paquete);
+}
+
+void enviar_fetch_instruccion(int socket_placa, uint32_t jid, uint32_t pc) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = FETCH_INSTRUCCION;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 2 * sizeof(uint32_t);
+    paquete->buffer->stream = malloc(paquete->buffer->size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &pc, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket_placa);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_fetch_instruccion(const void* stream, uint32_t size, uint32_t* jid, uint32_t* pc) {
+    if (stream == NULL || size < 2 * sizeof(uint32_t) || jid == NULL || pc == NULL) {
+        return false;
+    }
+    memcpy(jid, stream, sizeof(uint32_t));
+    memcpy(pc, (const char*)stream + sizeof(uint32_t), sizeof(uint32_t));
+    return true;
+}
+
+void enviar_respuesta_instruccion(int socket_core, const char* instruccion) {
+    const char* str = (instruccion != NULL) ? instruccion : "";
+    int len = (int)strlen(str) + 1;
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = RESPUESTA_INSTRUCCION;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = len;
+    paquete->buffer->stream = malloc(len);
+    memcpy(paquete->buffer->stream, str, len);
+
+    enviar_paquete(paquete, socket_core);
+    eliminar_paquete(paquete);
+}
+
+char* recibir_respuesta_instruccion(int socket) {
+    int cod_op = 0;
+    if (recv(socket, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+        return NULL;
+    }
+    if (cod_op != RESPUESTA_INSTRUCCION) {
+        return NULL;
+    }
+    t_buffer* buffer = recibir_buffer(socket);
+    if (buffer == NULL) {
+        return NULL;
+    }
+    char* instruccion = malloc(buffer->size + 1);
+    if (buffer->stream != NULL && buffer->size > 0) {
+        memcpy(instruccion, buffer->stream, buffer->size);
+    }
+    instruccion[buffer->size] = '\0';
+    eliminar_buffer(buffer);
+    return instruccion;
+}
+
+void enviar_creacion_job(int socket_placa, uint32_t jid, const char* path_script) {
+    const char* path = (path_script != NULL) ? path_script : "";
+    uint32_t len = (uint32_t)strlen(path) + 1;
+    uint32_t total_size = sizeof(uint32_t) + sizeof(uint32_t) + len;
+
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = CREACION_JOB;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = (int)total_size;
+    paquete->buffer->stream = malloc(total_size);
+
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + sizeof(uint32_t), &len, sizeof(uint32_t));
+    memcpy((char*)paquete->buffer->stream + 2 * sizeof(uint32_t), path, len);
+
+    enviar_paquete(paquete, socket_placa);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_creacion_job(const void* stream, uint32_t size, uint32_t* jid, char** path_script) {
+    if (stream == NULL || size < 2 * sizeof(uint32_t) || jid == NULL || path_script == NULL) {
+        return false;
+    }
+    memcpy(jid, stream, sizeof(uint32_t));
+    uint32_t len = 0;
+    memcpy(&len, (const char*)stream + sizeof(uint32_t), sizeof(uint32_t));
+    if (size < 2 * sizeof(uint32_t) + len) {
+        return false;
+    }
+    *path_script = malloc(len + 1);
+    memcpy(*path_script, (const char*)stream + 2 * sizeof(uint32_t), len);
+    (*path_script)[len] = '\0';
+    return true;
+}
+
+void enviar_interrupcion(int socket_core, uint32_t jid) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = INTERRUPCION;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(uint32_t);
+    paquete->buffer->stream = malloc(sizeof(uint32_t));
+    memcpy(paquete->buffer->stream, &jid, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket_core);
+    eliminar_paquete(paquete);
+}
+
+==> utils/src/utils/utils.h <==
+#ifndef UTILS_H_
+#define UTILS_H_
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <commons/string.h>
+#include <commons/log.h>
+#include <commons/config.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <commons/collections/list.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <readline/readline.h>
+#include "pcb.h"
+
+// Códigos de operación del protocolo. Compartido entre todos los módulos.
+// Cada integrante agrega los que necesite.
+typedef enum {
+    ERROR,
+    MENSAJE,
+    PAQUETE,
+    DESPACHO_JOB,
+    DESALOJO_JOB,
+    FETCH_INSTRUCCION,
+    RESPUESTA_INSTRUCCION,
+    INTERRUPCION,
+    CREACION_JOB
+
+    //  Placa <-> Planificador / Core 
+    FETCH_INSTRUCCION,
+    RESPUESTA_INSTRUCCION,
+    CREACION_JOB,
+    PLACA_CARGA_PAGINA,
+    PLACA_DESLOCKEO_PAGINAS,
+    PLACA_FINALIZAR_JOB,
+    
+    // Storage <-> Planificador 
+    STORAGE_GUARDAR_CHECKPOINT,
+    STORAGE_CARGAR_CHECKPOINT,
+    STORAGE_ELIMINAR_CHECKPOINT
+
+} op_code;
+
+// Identificador del módulo que se conecta (se envía en el handshake).
+typedef enum {
+    PLANIFICADOR,
+    PLACA,
+    STORAGE,
+    CORE
+} t_modulo;
+
+// Estrcutura utilitaria para rangos de direcciones físicas que el Core le traduce al Planificador
+typedef struct __attribute__((packed)) {
+    uint32_t direccion_fisica;
+    uint32_t tamanio;
+} t_rango_direccion_fisica;
+
+// --- Serialización ---
+typedef struct {
+    int size;
+    void* stream;
+} t_buffer;
+
+typedef struct {
+    op_code codigo_operacion;
+    t_buffer* buffer;
+} t_paquete;
+
+// --- Config / logger ---
+t_config* iniciar_config(char* archivo);
+
+// --- Sockets ---
+int  crear_conexion(char* ip, char* puerto, t_log* logger);
+int  iniciar_servidor(char* puerto, t_log* un_log, char* mensaje_server);
+int  esperar_cliente(int socket_servidor, t_log* un_log, char* mensaje);
+void liberar_conexion(int socket_conexion);
+
+// --- Handshake ---
+void    enviar_handshake(int socket_conexion, t_modulo tipo);
+int32_t handshake_servidor_id(int socket_conexion, int32_t id);
+
+// --- Paquetes ---
+t_paquete* crear_paquete(void);
+void       agregar_a_paquete(t_paquete* paquete, void* valor, int tamanio);
+void       enviar_paquete(t_paquete* paquete, int socket_cliente);
+void       eliminar_paquete(t_paquete* paquete);
+void       enviar_mensaje(char* mensaje, int socket_cliente);
+void*      serializar_paquete(t_paquete* paquete, int bytes);
+
+// --- Recepción ---
+t_buffer* recibir_buffer(int socket_cliente);
+void      eliminar_buffer(t_buffer* buffer);
+
+// --- Despacho y Desalojo ---
+void enviar_despacho_job(int socket_core, const t_contexto_ejecucion* contexto);
+void enviar_desalojo_job(int socket_planificador, const t_contexto_ejecucion* contexto, t_motivo_desalojo motivo);
+
+// --- Fetch e Instrucciones ---
+void    enviar_fetch_instruccion(int socket_placa, uint32_t jid, uint32_t pc);
+bool    deserializar_fetch_instruccion(const void* stream, uint32_t size, uint32_t* jid, uint32_t* pc);
+void    enviar_respuesta_instruccion(int socket_core, const char* instruccion);
+char*   recibir_respuesta_instruccion(int socket);
+
+// --- Creación de Job en Placa ---
+void    enviar_creacion_job(int socket_placa, uint32_t jid, const char* path_script);
+bool    deserializar_creacion_job(const void* stream, uint32_t size, uint32_t* jid, char** path_script);
+
+// --- Interrupciones ---
+void    enviar_interrupcion(int socket_core, uint32_t jid);
+
+#endif
+
+==> planificador/src/colas_estados.c <==
+#include "colas_estados.h"
+#include <stdlib.h>
+
+// Instancias de colas de estados
+t_queue* cola_new = NULL;
+t_queue* cola_ready = NULL;
+t_queue* cola_exec = NULL;
+t_queue* cola_blocked = NULL;
+t_queue* cola_exit = NULL;
+
+// Instancias de mutexes
+pthread_mutex_t mutex_cola_new;
+pthread_mutex_t mutex_cola_ready;
+pthread_mutex_t mutex_cola_exec;
+pthread_mutex_t mutex_cola_blocked;
+pthread_mutex_t mutex_cola_exit;
+
+// Instancias de semáforos
+sem_t sem_multiprogramacion;
+sem_t sem_jobs_en_new;
+sem_t sem_jobs_en_ready;
+
+void inicializar_colas_estados(int grado_multiprogramacion) {
+    cola_new = queue_create();
+    cola_ready = queue_create();
+    cola_exec = queue_create();
+    cola_blocked = queue_create();
+    cola_exit = queue_create();
+
+    pthread_mutex_init(&mutex_cola_new, NULL);
+    pthread_mutex_init(&mutex_cola_ready, NULL);
+    pthread_mutex_init(&mutex_cola_exec, NULL);
+    pthread_mutex_init(&mutex_cola_blocked, NULL);
+    pthread_mutex_init(&mutex_cola_exit, NULL);
+
+    sem_init(&sem_multiprogramacion, 0, (unsigned int)grado_multiprogramacion);
+    sem_init(&sem_jobs_en_new, 0, 0);
+    sem_init(&sem_jobs_en_ready, 0, 0);
+}
+
+static void destruir_pcb_elemento(void* elemento) {
+    t_pcb* pcb = (t_pcb*)elemento;
+    if (pcb != NULL) {
+        pcb_destroy(pcb);
+    }
+}
+
+void destruir_colas_estados(void) {
+    if (cola_new != NULL) {
+        pthread_mutex_lock(&mutex_cola_new);
+        queue_destroy_and_destroy_elements(cola_new, destruir_pcb_elemento);
+        cola_new = NULL;
+        pthread_mutex_unlock(&mutex_cola_new);
+        pthread_mutex_destroy(&mutex_cola_new);
+    }
+
+    if (cola_ready != NULL) {
+        pthread_mutex_lock(&mutex_cola_ready);
+        queue_destroy_and_destroy_elements(cola_ready, destruir_pcb_elemento);
+        cola_ready = NULL;
+        pthread_mutex_unlock(&mutex_cola_ready);
+        pthread_mutex_destroy(&mutex_cola_ready);
+    }
+
+    if (cola_exec != NULL) {
+        pthread_mutex_lock(&mutex_cola_exec);
+        queue_destroy_and_destroy_elements(cola_exec, destruir_pcb_elemento);
+        cola_exec = NULL;
+        pthread_mutex_unlock(&mutex_cola_exec);
+        pthread_mutex_destroy(&mutex_cola_exec);
+    }
+
+    if (cola_blocked != NULL) {
+        pthread_mutex_lock(&mutex_cola_blocked);
+        queue_destroy_and_destroy_elements(cola_blocked, destruir_pcb_elemento);
+        cola_blocked = NULL;
+        pthread_mutex_unlock(&mutex_cola_blocked);
+        pthread_mutex_destroy(&mutex_cola_blocked);
+    }
+
+    if (cola_exit != NULL) {
+        pthread_mutex_lock(&mutex_cola_exit);
+        queue_destroy_and_destroy_elements(cola_exit, destruir_pcb_elemento);
+        cola_exit = NULL;
+        pthread_mutex_unlock(&mutex_cola_exit);
+        pthread_mutex_destroy(&mutex_cola_exit);
+    }
+
+    sem_destroy(&sem_multiprogramacion);
+    sem_destroy(&sem_jobs_en_new);
+    sem_destroy(&sem_jobs_en_ready);
+}
+
+==> planificador/src/colas_estados.h <==
+#ifndef COLAS_ESTADOS_H_
+#define COLAS_ESTADOS_H_
+
+#include <pthread.h>
+#include <semaphore.h>
+#include <commons/collections/queue.h>
+#include <utils/pcb.h>
+
+// Colas de estados para PCBs
+extern t_queue* cola_new;
+extern t_queue* cola_ready;
+extern t_queue* cola_exec;
+extern t_queue* cola_blocked;
+extern t_queue* cola_exit;
+
+// Mutexes para acceso concurrente seguro a cada cola
+extern pthread_mutex_t mutex_cola_new;
+extern pthread_mutex_t mutex_cola_ready;
+extern pthread_mutex_t mutex_cola_exec;
+extern pthread_mutex_t mutex_cola_blocked;
+extern pthread_mutex_t mutex_cola_exit;
+
+// Semáforos de sincronización
+extern sem_t sem_multiprogramacion;
+extern sem_t sem_jobs_en_new;
+extern sem_t sem_jobs_en_ready;
+
+// Inicialización y liberación de estructuras
+void inicializar_colas_estados(int grado_multiprogramacion);
+void destruir_colas_estados(void);
+
+#endif /* COLAS_ESTADOS_H_ */
+
+==> planificador/src/main.c <==
+#include "main.h"
+#include <signal.h>
+#include "servicios.h"
+
+t_config* planificador_config = NULL;
+t_log*    planificador_logger = NULL;
+char* LOG_LEVEL = NULL;
+char* ALGORITMO_PLANIFICACION = NULL;
+int GRADO_MULTIPROGRAMACION = 4;
+double ESTIMACION_INICIAL = 10000.0;
+int RR_QUANTUM = 1500;
+int socket_placa = -1;
+int socket_storage = -1;
+
+static volatile sig_atomic_t server_activo = 1;
+static int socket_servidor_global = -1;
+static pthread_t hilo_conexiones_global;
+
+static void manejar_sigint(int sig) {
+    (void)sig;
+    server_activo = 0;
+    if (socket_servidor_global != -1) {
+        close(socket_servidor_global);
+        socket_servidor_global = -1;
+    }
+    pthread_cancel(hilo_conexiones_global);
+}
+
+static int   conectar_a_modulo(char* ip, char* puerto, char* nombre);
+static void* escuchar_cores(void* arg);
+static void* atender_core(void* arg);
+
+int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, manejar_sigint);
+
+    if (argc < 3) {
+        fprintf(stderr, "Uso: %s [Config] [Path Job Inicial]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    char* path_config = argv[1];
+    char* path_job_inicial = argv[2];
+
+    planificador_config = iniciar_config(path_config);
+    if (planificador_config == NULL) {
+        fprintf(stderr, "Error: no se pudo abrir la configuración %s\n", path_config);
+        return EXIT_FAILURE;
+    }
+
+    LOG_LEVEL = config_has_property(planificador_config, "LOG_LEVEL")
+        ? config_get_string_value(planificador_config, "LOG_LEVEL")
+        : "INFO";
+    ALGORITMO_PLANIFICACION = config_has_property(planificador_config, "ALGORITMO_PLANIFICACION")
+        ? config_get_string_value(planificador_config, "ALGORITMO_PLANIFICACION")
+        : "FIFO";
+
+    GRADO_MULTIPROGRAMACION = config_has_property(planificador_config, "GRADO_MULTIPROGRAMACION")
+        ? config_get_int_value(planificador_config, "GRADO_MULTIPROGRAMACION")
+        : 4;
+
+    ESTIMACION_INICIAL = config_has_property(planificador_config, "ESTIMACION_INICIAL")
+        ? config_get_double_value(planificador_config, "ESTIMACION_INICIAL")
+        : 10000.0;
+
+    RR_QUANTUM = config_has_property(planificador_config, "RR_QUANTUM")
+        ? config_get_int_value(planificador_config, "RR_QUANTUM")
+        : 1500;
+
+    planificador_logger = log_create("planificador.log", "planificador", 1,
+                                     log_level_from_string(LOG_LEVEL));
+    if (planificador_logger == NULL) {
+        fprintf(stderr, "Error: no se pudo crear el logger\n");
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+    log_debug(planificador_logger, "Iniciando planificador... Job inicial: %s", path_job_inicial);
+
+    // 1 & 2. Inicializar colas de estados y semáforos de sincronización
+    inicializar_colas_estados(GRADO_MULTIPROGRAMACION);
+    inicializar_planificador_corto_plazo();
+    //Inicializar las colas y hilos de Servicios Propios (Loader, Labeler y Logger)
+    inicializar_servicios();
+
+    // 3. Crear e iniciar el hilo del Planificador de Largo Plazo
+    if (iniciar_planificador_largo_plazo(ESTIMACION_INICIAL) != 0) {
+        log_error(planificador_logger, "Error al iniciar el hilo del planificador de largo plazo");
+        destruir_servicios();
+        destruir_planificador_corto_plazo();
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    // Iniciar el hilo del Planificador de Corto Plazo (FIFO)
+    if (iniciar_hilo_planificador_corto_plazo() != 0) {
+        log_error(planificador_logger, "Error al iniciar el hilo del planificador de corto plazo");
+        detener_planificador_largo_plazo();
+        destruir_servicios();
+        destruir_planificador_corto_plazo();
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    // 4. Inicialización del Job 0 y encolado en cola_new
+    t_pcb* pcb_0 = pcb_create(0, path_job_inicial, ESTIMACION_INICIAL);
+    if (pcb_0 == NULL) {
+        log_error(planificador_logger, "Error al crear el PCB del Job inicial 0");
+        detener_planificador_corto_plazo();
+        detener_planificador_largo_plazo();
+        destruir_servicios();
+        destruir_planificador_corto_plazo();
+        destruir_colas_estados();
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    pthread_mutex_lock(&mutex_cola_new);
+    queue_push(cola_new, pcb_0);
+    pthread_mutex_unlock(&mutex_cola_new);
+
+    sem_post(&sem_jobs_en_new);
+
+    log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb_0->jid);
+
+    // Conexiones salientes hacia Placa y Storage
+    socket_placa = conectar_a_modulo(config_get_string_value(planificador_config, "IP_PLACA"),
+                                     config_get_string_value(planificador_config, "PUERTO_PLACA"),
+                                     "PLACA");
+    if (socket_placa != -1) {
+        enviar_creacion_job(socket_placa, pcb_0->jid, pcb_0->path_script);
+    }
+    socket_storage = conectar_a_modulo(config_get_string_value(planificador_config, "IP_STORAGE"),
+                                       config_get_string_value(planificador_config, "PUERTO_STORAGE"),
+                                       "STORAGE");
+
+    // Servidor multihilo para escuchar Cores
+    char* puerto_escucha = config_get_string_value(planificador_config, "PUERTO_ESCUCHA");
+    int socket_servidor = iniciar_servidor(puerto_escucha, planificador_logger,
+                                           "Servidor del planificador");
+    if (socket_servidor <= 0) {
+        log_error(planificador_logger, "No se pudo iniciar el servidor en el puerto %s", puerto_escucha);
+        detener_planificador_largo_plazo();
+        destruir_servicios();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+    socket_servidor_global = socket_servidor;
+    log_debug(planificador_logger, "Servidor del planificador iniciado en puerto %s", puerto_escucha);
+
+    int* p_socket = malloc(sizeof(int));
+    if (p_socket == NULL) {
+        log_error(planificador_logger, "Error al asignar memoria para p_socket");
+        close(socket_servidor);
+        detener_planificador_largo_plazo();
+        destruir_servicios();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+    *p_socket = socket_servidor;
+
+    if (pthread_create(&hilo_conexiones_global, NULL, escuchar_cores, p_socket) != 0) {
+        perror("error al crear hilo de escucha");
+        free(p_socket);
+        close(socket_servidor);
+        detener_planificador_largo_plazo();
+        destruir_servicios();
+        destruir_colas_estados();
+        if (socket_placa != -1) liberar_conexion(socket_placa);
+        if (socket_storage != -1) liberar_conexion(socket_storage);
+        log_destroy(planificador_logger);
+        config_destroy(planificador_config);
+        return EXIT_FAILURE;
+    }
+
+    pthread_join(hilo_conexiones_global, NULL);
+
+    if (socket_servidor_global != -1) {
+        close(socket_servidor_global);
+        socket_servidor_global = -1;
+    }
+
+    detener_planificador_corto_plazo();
+    detener_planificador_largo_plazo();
+    destruir_servicios();
+    destruir_planificador_corto_plazo();
+    destruir_colas_estados();
+
+    if (socket_placa != -1) {
+        liberar_conexion(socket_placa);
+        socket_placa = -1;
+    }
+    if (socket_storage != -1) {
+        liberar_conexion(socket_storage);
+        socket_storage = -1;
+    }
+
+    log_destroy(planificador_logger);
+    config_destroy(planificador_config);
+    return 0;
+}
+
+static int conectar_a_modulo(char* ip, char* puerto, char* nombre) {
+    int socket = crear_conexion(ip, puerto, planificador_logger);
+    if (socket == -1) {
+        log_warning(planificador_logger, "No se pudo conectar con %s (%s:%s). Se continúa.",
+                    nombre, ip, puerto);
+        return -1;
+    }
+    enviar_handshake(socket, PLANIFICADOR);
+    log_info(planificador_logger, "Conectado a %s (%s:%s)", nombre, ip, puerto);
+    return socket;
+}
+
+static void* escuchar_cores(void* arg) {
+    int socket_servidor = *((int*) arg);
+    free(arg);
+
+    while (server_activo) {
+        int socket_cliente = esperar_cliente(socket_servidor, planificador_logger, "Nueva conexión");
+        if (socket_cliente == -1) {
+            if (!server_activo) {
+                break;
+            }
+            continue;
+        }
+
+        int32_t id = handshake_servidor_id(socket_cliente, 0);
+
+        char* nombre;
+        switch (id) {
+            case CORE:    nombre = "CORE";    break;
+            case PLACA:   nombre = "PLACA";   break;
+            case STORAGE: nombre = "STORAGE"; break;
+            case -1:
+                log_warning(planificador_logger, "Error en handshake, cerrando socket");
+                close(socket_cliente);
+                continue;
+            default:      nombre = "DESCONOCIDO"; break;
+        }
+        log_info(planificador_logger, "## Módulo: %s", nombre);
+
+        if (id == CORE) {
+            planificador_registrar_core(socket_cliente);
+        } else {
+            int* p_cliente = malloc(sizeof(int));
+            if (p_cliente == NULL) {
+                log_error(planificador_logger, "Error de memoria al aceptar cliente");
+                close(socket_cliente);
+                continue;
+            }
+            *p_cliente = socket_cliente;
+
+            pthread_t hilo;
+            pthread_create(&hilo, NULL, atender_core, p_cliente);
+            pthread_detach(hilo);
+        }
+    }
+    return NULL;
+}
+
+static void* atender_core(void* arg) {
+    int socket_cliente = *((int*) arg);
+    free(arg);
+
+    while (1) {
+        int cod_op;
+        if (recv(socket_cliente, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(planificador_logger, "Cliente desconectado.");
+            close(socket_cliente);
+            return NULL;
+        }
+
+        switch (cod_op) {
+            case MENSAJE: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    log_info(planificador_logger, "Mensaje recibido: %s", (char*) buffer->stream);
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            default:
+                log_warning(planificador_logger, "Operación desconocida: %d", cod_op);
+                break;
+        }
+    }
+    return NULL;
+}
+
+==> planificador/src/main.h <==
+#ifndef PLANIFICADOR_H
+#define PLANIFICADOR_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <string.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <commons/config.h>
+#include <utils/utils.h>
+#include "colas_estados.h"
+#include "planificador_largo_plazo.h"
+#include "planificador_corto_plazo.h"
+
+// Config y logger globales
+extern t_config* planificador_config;
+extern t_log*    planificador_logger;
+
+// Variables de config de uso frecuente
+extern char* LOG_LEVEL;
+extern char* ALGORITMO_PLANIFICACION;
+extern int GRADO_MULTIPROGRAMACION;
+extern double ESTIMACION_INICIAL;
+
+// Sockets a otros módulos (se usan en checkpoints siguientes)
+extern int socket_placa;
+extern int socket_storage;
+
+//Quantum (duh)
+extern int RR_QUANTUM;
+
+#endif
+
+==> planificador/src/planificador.config <==
+PUERTO_ESCUCHA=8000
+IP_PLACA=127.0.0.1
+PUERTO_PLACA=8001
+IP_STORAGE=127.0.0.1
+PUERTO_STORAGE=8002
+LOG_LEVEL=INFO
+ALGORITMO_PLANIFICACION=FIFO
+RR_QUANTUM=1500
+ESTIMACION_INICIAL=10000
+HRRN_ALFA=0.5
+GRADO_MULTIPROGRAMACION=4
+PATH_DATOS=/home/utnso/datos/
+RETARDO_LOADER=500
+PATH_REPORTES=/home/utnso/reportes.log
+
+==> planificador/src/planificador_corto_plazo.c <==
+#include "planificador_corto_plazo.h"
+#include "colas_estados.h"
+#include "main.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+pthread_t       hilo_planificador_corto_plazo;
+t_queue*        cores_libres = NULL;
+pthread_mutex_t mutex_cores_libres;
+sem_t           sem_cores_disponibles;
+
+static volatile bool corto_plazo_activo = false;
+static int           proximo_core_id = 1;
+static pthread_mutex_t mutex_core_id = PTHREAD_MUTEX_INITIALIZER;
+
+static inline int64_t obtener_timestamp_actual_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
+}
+
+void actualizar_estimacion_hrrn(t_pcb* pcb, double rafaga_real) {
+    if (pcb == NULL) return;
+    double alfa = HRRN_ALFA;
+    pcb->estimacion_rafaga = (alfa * rafaga_real) + ((1.0 - alfa) * pcb->estimacion_rafaga);
+}
+
+static double calcular_ratio_hrrn(t_pcb* pcb, int64_t tiempo_actual) {
+    int64_t w = tiempo_actual - pcb->tiempo_llegada_ready;
+    double s = pcb->estimacion_rafaga;
+    if (s <= 0.0) s = 1.0;
+    return 1.0 + ((double)w / s);
+}
+
+
+static void* mayor_response_ratio(void* a, void* b) {
+    t_pcb* pcb_a = (t_pcb*) a;
+    t_pcb* pcb_b = (t_pcb*) b;
+
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+    
+    double ratio_a = calcular_ratio_hrrn(pcb_a, tiempo_actual);
+    double ratio_b = calcular_ratio_hrrn(pcb_b, tiempo_actual);
+
+    return (ratio_a >= ratio_b) ? pcb_a : pcb_b;
+}
+
+typedef struct {
+    int      socket_core;
+    uint32_t jid;
+    int      quantum_ms;
+} t_timer_quantum_args;
+
+static void* hilo_timer_quantum(void* arg) {
+    t_timer_quantum_args* args = (t_timer_quantum_args*) arg;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+
+    usleep((useconds_t)args->quantum_ms * 1000);
+
+    enviar_interrupcion(args->socket_core, args->jid);
+
+    free(args);
+    return NULL;
+}
+
+static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint32_t tamanio, void** buffer_datos) {
+    if (socket_storage <= 0) return false;
+
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = op;
+    uint32_t len_nombre = strlen(nombre_chk) + 1;
+    
+    agregar_a_paquete(paquete, &len_nombre, sizeof(uint32_t));
+    agregar_a_paquete(paquete, (void*)nombre_chk, len_nombre);
+    agregar_a_paquete(paquete, &tamanio, sizeof(uint32_t));
+
+    if (op == STORAGE_GUARDAR_CHECKPOINT && buffer_datos != NULL && *buffer_datos != NULL) {
+        agregar_a_paquete(paquete, *buffer_datos, tamanio);
+    }
+
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    int cod_res = 0;
+    if (recv(socket_storage, &cod_res, sizeof(int), MSG_WAITALL) <= 0) {
+        return false;
+    }
+
+    if (cod_res == ERROR) return false;
+
+    if (op == STORAGE_CARGAR_CHECKPOINT && buffer_datos != NULL) {
+        t_buffer* buf = recibir_buffer(socket_storage);
+        if (buf != NULL && buf->stream != NULL) {
+            *buffer_datos = malloc(buf->size);
+            memcpy(*buffer_datos, buf->stream, buf->size);
+            eliminar_buffer(buf);
+        }
+    }
+
+    return true;
+}
+
+
+void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, void* buffer_stream) {
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+
+    if (motivo == MOTIVO_SYSCALL) {
+        pcb->cant_syscalls++;
+    }
+
+    switch (motivo) {
+        case MOTIVO_EXIT: {
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            pcb->estado = ESTADO_EXIT;
+            pcb->tiempo_fin = tiempo_actual;
+
+            pthread_mutex_lock(&mutex_cola_exit);
+            queue_push(cola_exit, pcb);
+            pthread_mutex_unlock(&mutex_cola_exit);
+
+            if (socket_placa > 0) {
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
+                agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+            }
+
+            sem_post(&sem_multiprogramacion);
+
+            int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
+
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
+            log_info(planificador_logger, 
+                     "## (%u) finalizó su ejecución con motivo de SUCCESS. Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Memoria Max: %u bytes, Syscalls: %u, Page Faults: %u, Transiciones EXEC: %u",
+                     pcb->jid,
+                     (long)tiempo_total,
+                     (long)pcb->tiempo_espera_ready_total,
+                     (long)pcb->tiempo_espera_new_total,
+                     pcb->max_memoria_dinamica,
+                     pcb->cant_syscalls,
+                     pcb->cant_page_faults,
+                     pcb->transiciones_ready_exec);
+
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_QUANTUM: {
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            log_info(planificador_logger, "## (%u) - Desalojado por fin de quantum", pcb->jid);
+
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = tiempo_actual;
+
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
+
+            sem_post(&sem_jobs_en_ready);
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_PAGE_FAULT: {
+
+            pcb->cant_page_faults++;
+
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            pcb->estado = ESTADO_BLOCKED;
+
+            pthread_mutex_lock(&mutex_cola_blocked);
+            queue_push(cola_blocked, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+
+            uint32_t nro_pagina = 0;
+            if (buffer_stream != NULL) {
+                memcpy(&nro_pagina, buffer_stream, sizeof(uint32_t));
+            }
+
+
+            if (socket_placa > 0) {
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_CARGA_PAGINA;
+                agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+
+                int respuesta_placa = 0;
+                recv(socket_placa, &respuesta_placa, sizeof(int), MSG_WAITALL);
+            }
+
+            pthread_mutex_lock(&mutex_cola_blocked);
+            list_remove_element(cola_blocked->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_blocked);
+
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+
+            sem_post(&sem_jobs_en_ready);
+            planificador_liberar_core(core);
+            break;
+        }
+
+        case MOTIVO_SYSCALL: {
+            planificador_liberar_core(core);
+            break;
+        }
+    }
+}
+
+
+t_pcb* seleccionar_siguiente_job_ready(void) {
+    pthread_mutex_lock(&mutex_cola_ready);
+
+    if (queue_is_empty(cola_ready)) {
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return NULL;
+    }
+
+    // Si usa FIFO o RR,  se remueve el primero
+    if (ALGORITMO_PLANIFICACION == NULL || 
+        strcmp(ALGORITMO_PLANIFICACION, "FIFO") == 0 || 
+        strcmp(ALGORITMO_PLANIFICACION, "RR") == 0) {
+        
+        t_pcb* pcb = (t_pcb*) queue_pop(cola_ready);
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return pcb;
+    }
+
+    // Algoritmo HRRN: recorre la cola para encontrar el mayor Response Ratio
+    t_pcb* elegido = (t_pcb*) list_get_maximum(cola_ready->elements, mayor_response_ratio);
+    
+    if (elegido != NULL) {
+        list_remove_element(cola_ready->elements, elegido);
+
+        int64_t tiempo_actual = obtener_timestamp_actual_ms();
+        double ratio = calcular_ratio_hrrn(elegido, tiempo_actual);
+
+        log_info(planificador_logger,
+                "## (%u) Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
+                 elegido->jid, ratio, elegido->estimacion_rafaga);
+
+        pthread_mutex_unlock(&mutex_cola_ready);
+        return elegido;
+    }
+
+    pthread_mutex_unlock(&mutex_cola_ready);
+    return NULL;
+}
+
+
+t_core* core_create(int id, int socket) {
+    t_core* core = malloc(sizeof(t_core));
+    if (core == NULL) {
+        return NULL;
+    }
+    core->id = id;
+    core->socket = socket;
+    return core;
+}
+
+void core_destroy(t_core* core) {
+    if (core != NULL) {
+        free(core);
+    }
+}
+
+void inicializar_planificador_corto_plazo(void) {
+    cores_libres = queue_create();
+    pthread_mutex_init(&mutex_cores_libres, NULL);
+    sem_init(&sem_cores_disponibles, 0, 0);
+    corto_plazo_activo = false;
+}
+
+void destruir_planificador_corto_plazo(void) {
+    pthread_mutex_lock(&mutex_cores_libres);
+    if (cores_libres != NULL) {
+        while (!queue_is_empty(cores_libres)) {
+            t_core* core = (t_core*) queue_pop(cores_libres);
+            if (core != NULL) {
+                close(core->socket);
+                core_destroy(core);
+            }
+        }
+        queue_destroy(cores_libres);
+        cores_libres = NULL;
+    }
+    pthread_mutex_unlock(&mutex_cores_libres);
+    pthread_mutex_destroy(&mutex_cores_libres);
+    sem_destroy(&sem_cores_disponibles);
+}
+
+void planificador_registrar_core(int socket_core) {
+    pthread_mutex_lock(&mutex_core_id);
+    int id = proximo_core_id++;
+    pthread_mutex_unlock(&mutex_core_id);
+
+    t_core* core = core_create(id, socket_core);
+    if (core == NULL) {
+        log_error(planificador_logger, "Error de memoria al crear estructura t_core");
+        close(socket_core);
+        return;
+    }
+
+    pthread_mutex_lock(&mutex_cores_libres);
+    queue_push(cores_libres, core);
+    pthread_mutex_unlock(&mutex_cores_libres);
+
+    sem_post(&sem_cores_disponibles);
+    log_debug(planificador_logger, "Core ID %d registrado y disponible para despacho", id);
+}
+
+void planificador_liberar_core(t_core* core) {
+    if (core == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&mutex_cores_libres);
+    queue_push(cores_libres, core);
+    pthread_mutex_unlock(&mutex_cores_libres);
+
+    sem_post(&sem_cores_disponibles);
+}
+
+int iniciar_hilo_planificador_corto_plazo(void) {
+    corto_plazo_activo = true;
+    if (pthread_create(&hilo_planificador_corto_plazo, NULL, ciclo_planificador_corto_plazo, NULL) != 0) {
+        log_error(planificador_logger, "Error al crear el hilo del planificador de corto plazo");
+        corto_plazo_activo = false;
+        return -1;
+    }
+    return 0;
+}
+
+void detener_planificador_corto_plazo(void) {
+    if (!corto_plazo_activo) {
+        return;
+    }
+    corto_plazo_activo = false;
+    pthread_cancel(hilo_planificador_corto_plazo);
+    pthread_join(hilo_planificador_corto_plazo, NULL);
+}
+
+void* ciclo_planificador_corto_plazo(void* arg) {
+    (void)arg;
+
+    while (corto_plazo_activo) {
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
+
+        // a. Esperar con sem_wait(&sem_jobs_en_ready) que exista al menos un Job en READY
+        if (sem_wait(&sem_jobs_en_ready) != 0) {
+            if (errno == EINTR && corto_plazo_activo) {
+                continue;
+            }
+            break;
+        }
+        if (!corto_plazo_activo) {
+            break;
+        }
+
+        // b. Esperar que haya al menos un Core disponible
+        if (sem_wait(&sem_cores_disponibles) != 0) {
+            if (errno == EINTR && corto_plazo_activo) {
+                sem_post(&sem_jobs_en_ready);
+                continue;
+            }
+            break;
+        }
+        if (!corto_plazo_activo) {
+            sem_post(&sem_cores_disponibles);
+            break;
+        }
+
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+        // c. Extraer con exclusión mutua el primer PCB de cola_ready (FIFO)
+        pthread_mutex_lock(&mutex_cola_ready);
+        t_pcb* pcb = (t_pcb*) queue_pop(cola_ready);
+        pthread_mutex_unlock(&mutex_cola_ready);
+
+        if (pcb == NULL) {
+            sem_post(&sem_cores_disponibles);
+            continue;
+        }
+
+        // Extraer un Core disponible
+        pthread_mutex_lock(&mutex_cores_libres);
+        t_core* core = (t_core*) queue_pop(cores_libres);
+        pthread_mutex_unlock(&mutex_cores_libres);
+
+        if (core == NULL) {
+            // Reinsertar PCB en READY
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+            sem_post(&sem_jobs_en_ready);
+            continue;
+        }
+
+        // d. Actualizar métricas del PCB:
+        //    - Acumular tiempo de espera en READY:
+        //      pcb->tiempo_espera_ready_total += tiempo_actual_ms - pcb->tiempo_llegada_ready
+        //    - Incrementar contador de transiciones:
+        //      pcb->transiciones_ready_exec++
+        //    - Guardar tiempo de inicio de ráfaga:
+        //      pcb->tiempo_inicio_ejecucion = tiempo_actual_ms
+        //    - Cambiar estado:
+        //      pcb->estado = ESTADO_EXEC
+        int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
+        pcb->tiempo_espera_ready_total += tiempo_actual_ms - pcb->tiempo_llegada_ready;
+        pcb->transiciones_ready_exec++;
+        pcb->tiempo_inicio_ejecucion = tiempo_actual_ms;
+        pcb->estado = ESTADO_EXEC;
+
+        // e. Insertar con exclusión mutua el PCB en cola_exec
+        pthread_mutex_lock(&mutex_cola_exec);
+        queue_push(cola_exec, pcb);
+        pthread_mutex_unlock(&mutex_cola_exec);
+
+        // f. Emitir log obligatorio de cambio de estado:
+        log_info(planificador_logger, "## (%u) Pasa del estado READY al estado EXEC", pcb->jid);
+
+        // Lanzar rutina de despacho y atención en un hilo dedicado para permitir paralelismo entre Cores
+        t_despacho_args* args = malloc(sizeof(t_despacho_args));
+        if (args == NULL) {
+            log_error(planificador_logger, "Error de memoria al despachar Job %u", pcb->jid);
+            // Ejecutar sincrónicamente en caso de falla de memoria
+            t_despacho_args args_stack = { .pcb = pcb, .core = core };
+            rutina_atencion_core(&args_stack);
+            continue;
+        }
+
+        args->pcb = pcb;
+        args->core = core;
+
+        pthread_t hilo_despacho;
+        if (pthread_create(&hilo_despacho, NULL, rutina_atencion_core, args) != 0) {
+            log_error(planificador_logger, "Error al crear hilo de atención de Core para Job %u", pcb->jid);
+            rutina_atencion_core(args);
+        } else {
+            pthread_detach(hilo_despacho);
+        }
+    }
+
+    return NULL;
+}
+
+void* rutina_atencion_core(void* arg) {
+    t_despacho_args* args = (t_despacho_args*) arg;
+    t_pcb*  pcb  = args->pcb;
+    t_core* core = args->core;
+    free(args);
+
+    // 3. Despacho y Comunicación con Core:
+    // Extraer el contexto de ejecución de 60 bytes del PCB y enviarlo
+    t_contexto_ejecucion* ctx = pcb_extraer_contexto(pcb);
+    if (ctx == NULL) {
+        log_error(planificador_logger, "Error al extraer contexto del Job %u", pcb->jid);
+        return NULL;
+    }
+
+    enviar_despacho_job(core->socket, ctx);
+    contexto_destroy(ctx);
+
+    
+    pthread_t hilo_timer;
+    bool timer_activo = false;
+    if (ALGORITMO_PLANIFICACION != NULL && strcmp(ALGORITMO_PLANIFICACION, "RR") == 0) {
+        t_timer_quantum_args* targs = malloc(sizeof(t_timer_quantum_args));
+        if (targs != NULL) {
+            targs->socket_core = core->socket;
+            targs->jid = pcb->jid;
+            targs->quantum_ms = RR_QUANTUM;
+            if (pthread_create(&hilo_timer, NULL, hilo_timer_quantum, targs) == 0) {
+                timer_activo = true;
+            } else {
+                log_error(planificador_logger, "Error al crear hilo de quantum para Job %u", pcb->jid);
+                free(targs);
+            }
+        }
+    }
+
+
+    // Esperar la respuesta con DESALOJO_JOB
+    while (1) {
+        int cod_op;
+        if (recv(core->socket, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_warning(planificador_logger, "Core desconectado durante la ejecución del Job %u", pcb->jid);
+
+            // Devolver Job a READY ante desconexión inesperada del Core
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            pcb->estado = ESTADO_READY;
+            pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            sem_post(&sem_jobs_en_ready);
+
+            close(core->socket);
+            core_destroy(core);
+            return NULL;
+        }
+
+        if (cod_op == MENSAJE) {
+            t_buffer* buf = recibir_buffer(core->socket);
+            if (buf != NULL) {
+                eliminar_buffer(buf);
+            }
+            continue;
+        }
+
+        if (cod_op == DESALOJO_JOB) {
+            // El Job se desalojó: cancelar el timer de quantum si seguía activo
+            if (timer_activo) {
+                pthread_cancel(hilo_timer);
+                pthread_join(hilo_timer, NULL);
+                timer_activo = false;
+            }
+
+            t_buffer* buffer = recibir_buffer(core->socket);
+            if (buffer == NULL) {
+                log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
+                break;
+            }
+            t_motivo_desalojo motivo = MOTIVO_EXIT;
+            t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
+            eliminar_buffer(buffer);
+
+            if (ctx_actualizado != NULL) {
+                pcb_actualizar_contexto(pcb, ctx_actualizado);
+                contexto_destroy(ctx_actualizado);
+            }
+
+            int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
+            int64_t rafaga = tiempo_actual_ms - pcb->tiempo_inicio_ejecucion;
+            pcb->rafaga_anterior = rafaga;
+
+            // 4. Procesamiento de Fin de Job (Motivo EXIT):
+            if (motivo == MOTIVO_EXIT) {
+                // a. Remover el PCB de cola_exec e insertarlo en cola_exit con exclusión mutua
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pthread_mutex_lock(&mutex_cola_exit);
+                queue_push(cola_exit, pcb);
+                pthread_mutex_unlock(&mutex_cola_exit);
+
+                // b. Cambiar estado: pcb->estado = ESTADO_EXIT
+                pcb->estado = ESTADO_EXIT;
+
+                // c. Liberar el cupo de multiprogramación
+                sem_post(&sem_multiprogramacion);
+
+                // d. Registrar tiempo de fin
+                pcb->tiempo_fin = tiempo_actual_ms;
+
+                // e. Calcular tiempo total de ejecución
+                int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
+
+                // f. Emitir log obligatorio de cambio de estado
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
+
+                // g. Emitir log obligatorio de fin de Job con estadísticas
+                log_info(planificador_logger,
+                         "## (%u) finalizó su ejecución con motivo de SUCCESS. Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Transiciones EXEC: %u",
+                         pcb->jid,
+                         (long) tiempo_total,
+                         (long) pcb->tiempo_espera_ready_total,
+                         (long) pcb->tiempo_espera_new_total,
+                         pcb->transiciones_ready_exec);
+
+                // h. Liberar el Core asignado
+                planificador_liberar_core(core);
+		            } else if (motivo == MOTIVO_QUANTUM) {
+                // Desalojo por fin de quantum (Round Robin): el Job vuelve a READY
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                log_info(planificador_logger, "## (%u) - Desalojado por fin de quantum", pcb->jid);
+
+                pcb->estado = ESTADO_READY;
+                pcb->tiempo_llegada_ready = tiempo_actual_ms;
+
+                pthread_mutex_lock(&mutex_cola_ready);
+                queue_push(cola_ready, pcb);
+                pthread_mutex_unlock(&mutex_cola_ready);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
+
+                sem_post(&sem_jobs_en_ready);
+
+                planificador_liberar_core(core);
+            } else {
+                log_debug(planificador_logger, "Job %u desalojado con motivo %d", pcb->jid, motivo);
+                planificador_liberar_core(core);
+            }
+            break;
+        } else {
+            log_warning(planificador_logger, "Operación inesperada del Core %d: %d", core->id, cod_op);
+        }
+    }
+
+    return NULL;
+}
+
+==> planificador/src/planificador_corto_plazo.h <==
+#ifndef PLANIFICADOR_CORTO_PLAZO_H_
+#define PLANIFICADOR_CORTO_PLAZO_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <commons/collections/queue.h>
+#include <utils/pcb.h>
+#include <utils/utils.h>
+
+// Estructura representativa de un Core conectado
+typedef struct {
+    int id;
+    int socket;
+} t_core;
+
+// Argumentos para la rutina de atención y despacho a Core
+typedef struct {
+    t_pcb*  pcb;
+    t_core* core;
+} t_despacho_args;
+
+// Declaraciones de sincronización y estado
+extern pthread_t       hilo_planificador_corto_plazo;
+extern t_queue*        cores_libres;
+extern pthread_mutex_t mutex_cores_libres;
+extern sem_t           sem_cores_disponibles;
+
+// Ciclo de vida del planificador de corto plazo
+void inicializar_planificador_corto_plazo(void);
+int  iniciar_hilo_planificador_corto_plazo(void);
+void detener_planificador_corto_plazo(void);
+void destruir_planificador_corto_plazo(void);
+
+// Ciclo principal del hilo despachador
+void* ciclo_planificador_corto_plazo(void* arg);
+
+// Gestión y pool de Cores
+t_core* core_create(int id, int socket);
+void    core_destroy(t_core* core);
+void    planificador_registrar_core(int socket_core);
+void    planificador_liberar_core(t_core* core);
+
+// Despacho y atención de retorno del Core
+void* rutina_atencion_core(void* arg);
+
+//Para algoritmo HRRN
+t_pcb*  seleccionar_siguiente_job_ready(void);
+void    actualizar_estimacion_hrrn(t_pcb* pcb, double rafaga_real);
+
+#endif /* PLANIFICADOR_CORTO_PLAZO_H_ */
+
+==> planificador/src/planificador_largo_plazo.c <==
+#include "planificador_largo_plazo.h"
+#include "colas_estados.h"
+#include "main.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <sys/time.h>
+
+pthread_t hilo_planificador_largo_plazo;
+static double estimacion_inicial_global = 10000.0;
+static uint32_t proximo_jid = 1;
+static pthread_mutex_t mutex_jid = PTHREAD_MUTEX_INITIALIZER;
+static volatile bool largo_plazo_activo = false;
+
+static inline int64_t obtener_timestamp_actual_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
+}
+
+void* ciclo_planificador_largo_plazo(void* arg) {
+    (void)arg;
+
+    while (largo_plazo_activo) {
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
+
+        // a. Esperar con sem_wait(&sem_jobs_en_new)
+        if (sem_wait(&sem_jobs_en_new) != 0) {
+            if (errno == EINTR && largo_plazo_activo) {
+                continue;
+            }
+            break;
+        }
+
+        if (!largo_plazo_activo) {
+            break;
+        }
+
+        // b. Esperar cupo con sem_wait(&sem_multiprogramacion)
+        if (sem_wait(&sem_multiprogramacion) != 0) {
+            if (errno == EINTR && largo_plazo_activo) {
+                sem_post(&sem_jobs_en_new);
+                continue;
+            }
+            break;
+        }
+
+        if (!largo_plazo_activo) {
+            sem_post(&sem_multiprogramacion);
+            break;
+        }
+
+        // Proteger sección crítica de cancelación para evitar dejar mutexes tomados
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+        // c. Tomar el primer PCB de cola_new con mutex
+        pthread_mutex_lock(&mutex_cola_new);
+        t_pcb* pcb = (t_pcb*) queue_pop(cola_new);
+        pthread_mutex_unlock(&mutex_cola_new);
+
+        if (pcb == NULL) {
+            sem_post(&sem_multiprogramacion);
+            continue;
+        }
+
+        // d. Actualizar métricas del PCB:
+        //    - pcb->tiempo_espera_new_total = tiempo_actual_ms - pcb->tiempo_creacion
+        //    - pcb->tiempo_llegada_ready = tiempo_actual_ms
+        //    - pcb->estado = ESTADO_READY
+        int64_t tiempo_actual_ms = obtener_timestamp_actual_ms();
+        pcb->tiempo_espera_new_total = tiempo_actual_ms - pcb->tiempo_creacion;
+        pcb->tiempo_llegada_ready = tiempo_actual_ms;
+        pcb->estado = ESTADO_READY;
+
+        // e. Insertar el PCB en cola_ready con mutex
+        pthread_mutex_lock(&mutex_cola_ready);
+        queue_push(cola_ready, pcb);
+        pthread_mutex_unlock(&mutex_cola_ready);
+
+        // f. Ejecutar sem_post(&sem_jobs_en_ready)
+        sem_post(&sem_jobs_en_ready);
+
+        // g. Emitir log obligatorio
+        log_info(planificador_logger, "## (%u) Pasa del estado NEW al estado READY", pcb->jid);
+    }
+
+    return NULL;
+}
+
+int iniciar_planificador_largo_plazo(double estimacion_inicial) {
+    estimacion_inicial_global = estimacion_inicial;
+    largo_plazo_activo = true;
+
+    if (pthread_create(&hilo_planificador_largo_plazo, NULL, ciclo_planificador_largo_plazo, NULL) != 0) {
+        log_error(planificador_logger, "Error al crear el hilo del planificador de largo plazo");
+        largo_plazo_activo = false;
+        return -1;
+    }
+
+    return 0;
+}
+
+void detener_planificador_largo_plazo(void) {
+    if (!largo_plazo_activo) {
+        return;
+    }
+
+    largo_plazo_activo = false;
+    pthread_cancel(hilo_planificador_largo_plazo);
+    pthread_join(hilo_planificador_largo_plazo, NULL);
+}
+
+uint32_t planificador_crear_job(const char* path_script) {
+    pthread_mutex_lock(&mutex_jid);
+    uint32_t jid = proximo_jid++;
+    pthread_mutex_unlock(&mutex_jid);
+
+    t_pcb* pcb = pcb_create(jid, path_script, estimacion_inicial_global);
+    if (pcb == NULL) {
+        log_error(planificador_logger, "Error al crear PCB para el script: %s", path_script);
+        return (uint32_t)-1;
+    }
+
+    pthread_mutex_lock(&mutex_cola_new);
+    queue_push(cola_new, pcb);
+    pthread_mutex_unlock(&mutex_cola_new);
+
+    sem_post(&sem_jobs_en_new);
+
+    log_info(planificador_logger, "## (%u) Se crea el Job - Estado: NEW", pcb->jid);
+
+    if (socket_placa != -1) {
+        enviar_creacion_job(socket_placa, pcb->jid, pcb->path_script);
+    }
+
+    return jid;
+}
+
+void planificador_set_proximo_jid(uint32_t nuevo_jid) {
+    pthread_mutex_lock(&mutex_jid);
+    proximo_jid = nuevo_jid;
+    pthread_mutex_unlock(&mutex_jid);
+}
+
+==> planificador/src/planificador_largo_plazo.h <==
+#ifndef PLANIFICADOR_LARGO_PLAZO_H_
+#define PLANIFICADOR_LARGO_PLAZO_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <pthread.h>
+
+// Hilo del planificador de largo plazo
+extern pthread_t hilo_planificador_largo_plazo;
+
+// Inicialización y detención del planificador de largo plazo
+int   iniciar_planificador_largo_plazo(double estimacion_inicial);
+void  detener_planificador_largo_plazo(void);
+void* ciclo_planificador_largo_plazo(void* arg);
+
+// API para crear nuevos jobs (para Job 0 y syscall INIT_JOB)
+uint32_t planificador_crear_job(const char* path_script);
+
+// Función auxiliar para tests
+void planificador_set_proximo_jid(uint32_t nuevo_jid);
+
+#endif /* PLANIFICADOR_LARGO_PLAZO_H_ */
+
+==> planificador/src/servicios.c <==
+#include "servicios.h"
+#include "colas_estados.h"
+#include "main.h"
+#include <unistd.h>
+#include <sys/time.h>
+
+static t_queue* cola_loader = NULL;
+static t_queue* cola_labeler = NULL;
+static t_queue* cola_logger = NULL;
+
+static pthread_mutex_t mutex_loader = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mutex_labeler = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mutex_logger = PTHREAD_MUTEX_INITIALIZER;
+
+static sem_t sem_loader;
+static sem_t sem_labeler;
+static sem_t sem_logger;
+
+static pthread_t hilo_loader;
+static pthread_t hilo_labeler;
+static pthread_t hilo_logger;
+
+static volatile bool servicios_activos = false;
+
+static inline int64_t obtener_timestamp_actual_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return ((int64_t)tv.tv_sec) * 1000 + (tv.tv_usec / 1000);
+}
+
+
+static void destruir_peticion_servicio(t_peticion_servicio* pet) {
+    if (pet == NULL) return;
+    if (pet->nombre_archivo != NULL) free(pet->nombre_archivo);
+    if (pet->direcciones_fisicas != NULL) list_destroy_and_destroy_elements(pet->direcciones_fisicas, free);
+    free(pet);
+}
+
+
+static void solicitar_deslockeo_paginas_placa(uint32_t jid) {
+    if (socket_placa <= 0) return;
+    
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = PLACA_DESLOCKEO_PAGINAS;
+    agregar_a_paquete(paquete, &jid, sizeof(uint32_t));
+    enviar_paquete(paquete, socket_placa);
+    eliminar_paquete(paquete);
+
+    log_info(planificador_logger, "## (%u) - Deslockeo de páginas", jid);
+}
+
+
+static void desbloquear_y_pasar_a_ready(t_pcb* pcb, const char* nombre_servicio) {
+    pthread_mutex_lock(&mutex_cola_blocked);
+    list_remove_element(cola_blocked->elements, pcb);
+    pthread_mutex_unlock(&mutex_cola_blocked);
+
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+    pcb->tiempo_llegada_ready = tiempo_actual;
+    pcb->estado = ESTADO_READY;
+
+    pthread_mutex_lock(&mutex_cola_ready);
+    queue_push(cola_ready, pcb);
+    pthread_mutex_unlock(&mutex_cola_ready);
+
+    sem_post(&sem_jobs_en_ready);
+
+
+    log_info(planificador_logger, "## (%u) finalizó %s y pasa a READY", pcb->jid, nombre_servicio);
+    log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+}
+
+// --- Hilo Consumidor: LOADER ---
+static void* ciclo_servicio_loader(void* arg) {
+    (void)arg;
+    while (servicios_activos) {
+        sem_wait(&sem_loader);
+        if (!servicios_activos) break;
+
+        pthread_mutex_lock(&mutex_loader);
+        t_peticion_servicio* pet = (t_peticion_servicio*) queue_pop(cola_loader);
+        pthread_mutex_unlock(&mutex_loader);
+
+        if (pet == NULL) continue;
+
+        log_info(planificador_logger, "## (%u) inicia LOADER", pet->pcb->jid);
+
+        char path_completo[512];
+        snprintf(path_completo, sizeof(path_completo), "%s/%s", config_get_string_value(planificador_config, "PATH_DATOS"), pet->nombre_archivo);
+
+        FILE* f = fopen(path_completo, "rb");
+        if (f != NULL) {
+            void* buffer_datos = malloc(pet->tamanio);
+            memset(buffer_datos, 0, pet->tamanio);
+            size_t leidos = fread(buffer_datos, 1, pet->tamanio, f);
+            fclose(f);
+
+
+            int retardo = config_get_int_value(planificador_config, "RETARDO_LOADER");
+            usleep(retardo * 1000);
+
+            // escribe lo leido en la memoria de la Placa en las direcciones fisicas
+            if (socket_placa > 0 && leidos > 0) {
+                uint32_t offset_buffer = 0;
+                for (int i = 0; i < list_size(pet->direcciones_fisicas); i++) {
+                    t_rango_direccion_fisica* rango = list_get(pet->direcciones_fisicas, i);
+                    
+                    t_paquete* paquete = crear_paquete();
+                    paquete->codigo_operacion = PLACA_ESCRIBIR_MEMORIA;
+                    agregar_a_paquete(paquete, &(pet->pcb->jid), sizeof(uint32_t));
+                    agregar_a_paquete(paquete, &(rango->direccion_fisica), sizeof(uint32_t));
+                    agregar_a_paquete(paquete, &(rango->tamanio), sizeof(uint32_t));
+                    agregar_a_paquete(paquete, (char*)buffer_datos + offset_buffer, rango->tamanio);
+                    enviar_paquete(paquete, socket_placa);
+                    eliminar_paquete(paquete);
+
+                    log_info(planificador_logger, "## (%u) - Escritura Dirección Física: %u Tamaño: %u", 
+                             pet->pcb->jid, rango->direccion_fisica, rango->tamanio);
+
+                    offset_buffer += rango->tamanio;
+                }
+            }
+            free(buffer_datos);
+        } else {
+            log_error(planificador_logger, "Loader: No se pudo abrir el archivo %s", path_completo);
+        }
+
+        solicitar_deslockeo_paginas_placa(pet->pcb->jid);
+        desbloquear_y_pasar_a_ready(pet->pcb, "LOADER");
+        destruir_peticion_servicio(pet);
+    }
+    return NULL;
+}
+
+// --- Hilo Consumidor: LABELER ---
+static void* ciclo_servicio_labeler(void* arg) {
+    (void)arg;
+    while (servicios_activos) {
+        sem_wait(&sem_labeler);
+        if (!servicios_activos) break;
+
+        pthread_mutex_lock(&mutex_labeler);
+        t_peticion_servicio* pet = (t_peticion_servicio*) queue_pop(cola_labeler);
+        pthread_mutex_unlock(&mutex_labeler);
+
+        if (pet == NULL) continue;
+
+
+        log_info(planificador_logger, "## (%u) inicia LABELER", pet->pcb->jid);
+
+        log_info(planificador_logger, "## (%u) - Ingrese %u caracteres:", pet->pcb->jid, pet->tamanio);
+        printf("## (%u) - Ingrese %u caracteres: ", pet->pcb->jid, pet->tamanio);
+        fflush(stdout);
+
+        char* entrada_usuario = malloc(pet->tamanio + 1);
+        memset(entrada_usuario, 0, pet->tamanio + 1);
+        
+        if (fgets(entrada_usuario, pet->tamanio + 1, stdin) == NULL) {
+            memset(entrada_usuario, 'A', pet->tamanio);
+        }
+
+        if (socket_placa > 0) {
+            uint32_t offset_buffer = 0;
+            for (int i = 0; i < list_size(pet->direcciones_fisicas); i++) {
+                t_rango_direccion_fisica* rango = list_get(pet->direcciones_fisicas, i);
+                
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_ESCRIBIR_MEMORIA;
+                agregar_a_paquete(paquete, &(pet->pcb->jid), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &(rango->direccion_fisica), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &(rango->tamanio), sizeof(uint32_t));
+                agregar_a_paquete(paquete, entrada_usuario + offset_buffer, rango->tamanio);
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+
+                log_info(planificador_logger, "## (%u) - Escritura Dirección Física: %u Tamaño: %u", 
+                         pet->pcb->jid, rango->direccion_fisica, rango->tamanio);
+
+                offset_buffer += rango->tamanio;
+            }
+        }
+        free(entrada_usuario);
+
+        solicitar_deslockeo_paginas_placa(pet->pcb->jid);
+        desbloquear_y_pasar_a_ready(pet->pcb, "LABELER");
+        destruir_peticion_servicio(pet);
+    }
+    return NULL;
+}
+
+// --- Hilo Consumidor: LOGGER ---
+static void* ciclo_servicio_logger(void* arg) {
+    (void)arg;
+    while (servicios_activos) {
+        sem_wait(&sem_logger);
+        if (!servicios_activos) break;
+
+        pthread_mutex_lock(&mutex_logger);
+        t_peticion_servicio* pet = (t_peticion_servicio*) queue_pop(cola_logger);
+        pthread_mutex_unlock(&mutex_logger);
+
+        if (pet == NULL) continue;
+
+        log_info(planificador_logger, "## (%u) inicia LOGGER", pet->pcb->jid);
+
+        void* buffer_lectura = malloc(pet->tamanio);
+        memset(buffer_lectura, 0, pet->tamanio);
+
+        // leer de la memoria de la Placa en las direcciones físicas
+        if (socket_placa > 0) {
+            uint32_t offset_buffer = 0;
+            for (int i = 0; i < list_size(pet->direcciones_fisicas); i++) {
+                t_rango_direccion_fisica* rango = list_get(pet->direcciones_fisicas, i);
+
+                t_paquete* paquete = crear_paquete();
+                paquete->codigo_operacion = PLACA_LEER_MEMORIA;
+                agregar_a_paquete(paquete, &(pet->pcb->jid), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &(rango->direccion_fisica), sizeof(uint32_t));
+                agregar_a_paquete(paquete, &(rango->tamanio), sizeof(uint32_t));
+                enviar_paquete(paquete, socket_placa);
+                eliminar_paquete(paquete);
+
+                log_info(planificador_logger, "## (%u) - Lectura Dirección Física: %u Tamaño: %u", 
+                         pet->pcb->jid, rango->direccion_fisica, rango->tamanio);
+
+                t_buffer* buf = recibir_buffer(socket_placa);
+                if (buf != NULL && buf->stream != NULL && buf->size >= (int)rango->tamanio) {
+                    memcpy((char*)buffer_lectura + offset_buffer, buf->stream, rango->tamanio);
+                    eliminar_buffer(buf);
+                }
+                offset_buffer += rango->tamanio;
+            }
+        }
+
+        // convierte buffer en ASCII Hexadecimal
+        char* hex_string = malloc((pet->tamanio * 2) + 1);
+        for (uint32_t k = 0; k < pet->tamanio; k++) {
+            sprintf(hex_string + (k * 2), "%02X", ((unsigned char*)buffer_lectura)[k]);
+        }
+        hex_string[pet->tamanio * 2] = '\0';
+
+        // escribe en el archivo PATH_REPORTES 
+        const char* path_reportes = config_get_string_value(planificador_config, "PATH_REPORTES");
+        FILE* f_rep = fopen(path_reportes, "a");
+        if (f_rep != NULL) {
+            fprintf(f_rep, "## (%u) - %s\n", pet->pcb->jid, hex_string);
+            fclose(f_rep);
+        } else {
+            log_error(planificador_logger, "Logger: No se pudo abrir el archivo de reportes %s", path_reportes);
+        }
+
+        free(hex_string);
+        free(buffer_lectura);
+
+        solicitar_deslockeo_paginas_placa(pet->pcb->jid);
+        desbloquear_y_pasar_a_ready(pet->pcb, "LOGGER");
+        destruir_peticion_servicio(pet);
+    }
+    return NULL;
+}
+
+
+void inicializar_servicios(void) {
+    cola_loader = queue_create();
+    cola_labeler = queue_create();
+    cola_logger = queue_create();
+
+    sem_init(&sem_loader, 0, 0);
+    sem_init(&sem_labeler, 0, 0);
+    sem_init(&sem_logger, 0, 0);
+
+    servicios_activos = true;
+
+    pthread_create(&hilo_loader, NULL, ciclo_servicio_loader, NULL);
+    pthread_create(&hilo_labeler, NULL, ciclo_servicio_labeler, NULL);
+    pthread_create(&hilo_logger, NULL, ciclo_servicio_logger, NULL);
+}
+
+void destruir_servicios(void) {
+    servicios_activos = false;
+
+    sem_post(&sem_loader);
+    sem_post(&sem_labeler);
+    sem_post(&sem_logger);
+
+    pthread_cancel(hilo_loader);
+    pthread_cancel(hilo_labeler);
+    pthread_cancel(hilo_logger);
+
+    pthread_join(hilo_loader, NULL);
+    pthread_join(hilo_labeler, NULL);
+    pthread_join(hilo_logger, NULL);
+
+    if (cola_loader) queue_destroy_and_destroy_elements(cola_loader, (void*)destruir_peticion_servicio);
+    if (cola_labeler) queue_destroy_and_destroy_elements(cola_labeler, (void*)destruir_peticion_servicio);
+    if (cola_logger) queue_destroy_and_destroy_elements(cola_logger, (void*)destruir_peticion_servicio);
+
+    sem_destroy(&sem_loader);
+    sem_destroy(&sem_labeler);
+    sem_destroy(&sem_logger);
+}
+
+void encolar_peticion_loader(t_pcb* pcb, const char* nombre_archivo, uint32_t tamanio, t_list* dirs_fisicas) {
+    t_peticion_servicio* pet = malloc(sizeof(t_peticion_servicio));
+    pet->pcb = pcb;
+    pet->nombre_archivo = strdup(nombre_archivo);
+    pet->tamanio = tamanio;
+    pet->direcciones_fisicas = dirs_fisicas;
+
+    pthread_mutex_lock(&mutex_loader);
+    queue_push(cola_loader, pet);
+    pthread_mutex_unlock(&mutex_loader);
+
+    sem_post(&sem_loader);
+}
+
+void encolar_peticion_labeler(t_pcb* pcb, uint32_t tamanio, t_list* dirs_fisicas) {
+    t_peticion_servicio* pet = malloc(sizeof(t_peticion_servicio));
+    pet->pcb = pcb;
+    pet->nombre_archivo = NULL;
+    pet->tamanio = tamanio;
+    pet->direcciones_fisicas = dirs_fisicas;
+
+    pthread_mutex_lock(&mutex_labeler);
+    queue_push(cola_labeler, pet);
+    pthread_mutex_unlock(&mutex_labeler);
+
+    sem_post(&sem_labeler);
+}
+
+void encolar_peticion_logger(t_pcb* pcb, uint32_t tamanio, t_list* dirs_fisicas) {
+    t_peticion_servicio* pet = malloc(sizeof(t_peticion_servicio));
+    pet->pcb = pcb;
+    pet->nombre_archivo = NULL;
+    pet->tamanio = tamanio;
+    pet->direcciones_fisicas = dirs_fisicas;
+
+    pthread_mutex_lock(&mutex_logger);
+    queue_push(cola_logger, pet);
+    pthread_mutex_unlock(&mutex_logger);
+
+    sem_post(&sem_logger);
+}
+==> planificador/src/servicios.h <==
+#ifndef SERVICIOS_H_
+#define SERVICIOS_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <commons/collections/queue.h>
+#include <commons/log.h>
+#include <commons/config.h>
+#include <utils/pcb.h>
+#include <utils/utils.h>
+
+typedef struct {
+    t_pcb* pcb;
+    char* nombre_archivo;                    
+    uint32_t tamanio;
+    t_list* direcciones_fisicas;                  
+} t_peticion_servicio;
+
+
+void inicializar_servicios(void);
+void destruir_servicios(void);
+
+void encolar_peticion_loader(t_pcb* pcb, const char* nombre_archivo, uint32_t tamanio, t_list* dirs_fisicas);
+void encolar_peticion_labeler(t_pcb* pcb, uint32_t tamanio, t_list* dirs_fisicas);
+void encolar_peticion_logger(t_pcb* pcb, uint32_t tamanio, t_list* dirs_fisicas);
+
+#endif 
+==> placa/src/main.c <==
+#include "main.h"
+
+t_config* placa_config = NULL;
+t_log*    placa_logger = NULL;
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        fprintf(stderr, "Uso: %s [Path Config]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    char* path_config = argv[1];
+
+    placa_config = iniciar_config(path_config);
+
+    char* log_level = config_get_string_value(placa_config, "LOG_LEVEL");
+    placa_logger = iniciar_placa_logger(log_level);
+
+    log_debug(placa_logger, "Iniciando módulo Placa con archivo de configuración %s...", path_config);
+
+    placa_inicializar_estructuras();
+
+    int socket_servidor = iniciar_servidor_placa(placa_config, placa_logger);
+    if (socket_servidor <= 0) {
+        log_error(placa_logger, "No se pudo levantar el servidor de Placa");
+        placa_destruir_estructuras();
+        config_destroy(placa_config);
+        log_destroy(placa_logger);
+        return EXIT_FAILURE;
+    }
+
+    int* p_socket = malloc(sizeof(int));
+    *p_socket = socket_servidor;
+
+    pthread_t hilo_conexiones;
+    if (pthread_create(&hilo_conexiones, NULL, escuchar_conexiones, p_socket) != 0) {
+        log_error(placa_logger, "Error al crear hilo de escucha de conexiones");
+        free(p_socket);
+        close(socket_servidor);
+        placa_destruir_estructuras();
+        config_destroy(placa_config);
+        log_destroy(placa_logger);
+        return EXIT_FAILURE;
+    }
+
+    pthread_join(hilo_conexiones, NULL);
+
+    log_debug(placa_logger, "Finalizando módulo Placa...");
+    close(socket_servidor);
+    placa_destruir_estructuras();
+    config_destroy(placa_config);
+    log_destroy(placa_logger);
+
+    return 0;
+}
+
+==> placa/src/main.h <==
+#ifndef MAIN_H_
+#define MAIN_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <string.h>
+#include <readline/readline.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <commons/config.h>
+#include <utils/utils.h>
+#include "placa_utils.h"
+
+// Config y logger globales
+extern t_config* placa_config;
+extern t_log*    placa_logger;
+
+#endif
+
+==> placa/src/placa_utils.c <==
+#include "placa_utils.h"
+#include "main.h"
+
+// --- Logger ---
+
+t_log* iniciar_placa_logger(char* log_level) {
+    t_log* logger = log_create("placa.log", "placa", 1, log_level_from_string(log_level));
+    if (logger == NULL) {
+        fprintf(stderr, "Error: no se pudo crear el archivo de log para Placa\n");
+        exit(EXIT_FAILURE);
+    }
+    return logger;
+}
+
+// --- Conexiones y Servidor Multihilo ---
+
+int iniciar_servidor_placa(t_config* config, t_log* logger) {
+    char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    int socket_servidor = iniciar_servidor(puerto_escucha, logger, "Servidor de la Placa");
+    if (socket_servidor <= 0) {
+        log_error(logger, "No se pudo iniciar el servidor de Placa en el puerto %s", puerto_escucha);
+        return -1;
+    }
+    log_debug(logger, "Servidor de Placa iniciado exitosamente en el puerto %s", puerto_escucha);
+    return socket_servidor;
+}
+
+void* escuchar_conexiones(void* arg) {
+    int socket_servidor = *((int*) arg);
+    free(arg);
+
+    while (1) {
+        int socket_cliente = esperar_cliente(socket_servidor, placa_logger, "Nueva conexión en Placa");
+        if (socket_cliente == -1) {
+            continue;
+        }
+
+        int32_t id = handshake_servidor_id(socket_cliente, -1);
+
+        char* nombre;
+        switch (id) {
+            case PLANIFICADOR:
+                nombre = "PLANIFICADOR";
+                break;
+            case CORE:
+                nombre = "CORE";
+                break;
+            case STORAGE:
+                nombre = "STORAGE";
+                break;
+            case -1:
+                log_warning(placa_logger, "Error en handshake, cerrando socket cliente");
+                close(socket_cliente);
+                continue;
+            default:
+                nombre = "DESCONOCIDO";
+                break;
+        }
+
+        // Log obligatorio de conexión recibida
+        log_info(placa_logger, "## Módulo: %s", nombre);
+
+        t_cliente_placa* cliente = malloc(sizeof(t_cliente_placa));
+        cliente->socket = socket_cliente;
+        cliente->modulo = (t_modulo) id;
+        snprintf(cliente->nombre, sizeof(cliente->nombre), "%s", nombre);
+
+        pthread_t hilo_cliente;
+        if (pthread_create(&hilo_cliente, NULL, atender_cliente, cliente) != 0) {
+            log_error(placa_logger, "Error al crear hilo para atender al cliente %s", nombre);
+            close(socket_cliente);
+            free(cliente);
+            continue;
+        }
+        pthread_detach(hilo_cliente);
+    }
+    return NULL;
+}
+
+void* atender_cliente(void* arg) {
+    t_cliente_placa* cliente = (t_cliente_placa*) arg;
+    int socket_cliente = cliente->socket;
+
+    while (1) {
+        int cod_op;
+        if (recv(socket_cliente, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(placa_logger, "Cliente %s desconectado de Placa.", cliente->nombre);
+            close(socket_cliente);
+            free(cliente);
+            return NULL;
+        }
+
+        switch (cod_op) {
+            case MENSAJE: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    if (buffer->stream != NULL && buffer->size > 0) {
+                        char* mensaje = malloc(buffer->size + 1);
+                        memcpy(mensaje, buffer->stream, buffer->size);
+                        mensaje[buffer->size] = '\0';
+                        log_info(placa_logger, "Mensaje recibido de %s: %s", cliente->nombre, mensaje);
+                        free(mensaje);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PAQUETE: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    log_info(placa_logger, "Paquete recibido de %s (tamaño: %d bytes)", cliente->nombre, buffer->size);
+                    int offset = 0;
+                    while (offset + (int)sizeof(int) <= buffer->size) {
+                        int tamanio = 0;
+                        memcpy(&tamanio, buffer->stream + offset, sizeof(int));
+                        offset += sizeof(int);
+                        if (tamanio > 0 && offset + tamanio <= buffer->size) {
+                            char* valor = malloc(tamanio + 1);
+                            memcpy(valor, buffer->stream + offset, tamanio);
+                            valor[tamanio] = '\0';
+                            log_debug(placa_logger, "Dato del paquete de %s: %s", cliente->nombre, valor);
+                            free(valor);
+                            offset += tamanio;
+                        } else {
+                            break;
+                        }
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case FETCH_INSTRUCCION: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    uint32_t pc = 0;
+                    if (deserializar_fetch_instruccion(buffer->stream, buffer->size, &jid, &pc)) {
+                        char* instruccion = placa_obtener_instruccion(jid, pc);
+                        log_info(placa_logger, "## JID: %u - Obtener instrucción: %u - Instrucción: %s",
+                                 jid, pc, instruccion);
+                        enviar_respuesta_instruccion(socket_cliente, instruccion);
+                        free(instruccion);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case CREACION_JOB: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    uint32_t jid = 0;
+                    char* path_script = NULL;
+                    if (deserializar_creacion_job(buffer->stream, buffer->size, &jid, &path_script)) {
+                        placa_registrar_job(jid, path_script);
+                        log_info(placa_logger, "## JID: %u - Job Creado", jid);
+                        free(path_script);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            default:
+                log_warning(placa_logger, "Operación desconocida recibida de %s: %d", cliente->nombre, cod_op);
+                break;
+        }
+    }
+    free(cliente);
+    return NULL;
+}
+
+// --- Gestión de Scripts e Instrucciones ---
+
+static t_dictionary* scripts_por_jid = NULL;
+static pthread_mutex_t mutex_scripts = PTHREAD_MUTEX_INITIALIZER;
+
+void placa_inicializar_estructuras(void) {
+    pthread_mutex_lock(&mutex_scripts);
+    if (scripts_por_jid == NULL) {
+        scripts_por_jid = dictionary_create();
+    }
+    pthread_mutex_unlock(&mutex_scripts);
+}
+
+void placa_destruir_estructuras(void) {
+    pthread_mutex_lock(&mutex_scripts);
+    if (scripts_por_jid != NULL) {
+        dictionary_destroy_and_destroy_elements(scripts_por_jid, free);
+        scripts_por_jid = NULL;
+    }
+    pthread_mutex_unlock(&mutex_scripts);
+}
+
+void placa_registrar_job(uint32_t jid, const char* path_script) {
+    char key[32];
+    snprintf(key, sizeof(key), "%u", jid);
+
+    pthread_mutex_lock(&mutex_scripts);
+    if (scripts_por_jid == NULL) {
+        scripts_por_jid = dictionary_create();
+    }
+    char* prev = dictionary_remove(scripts_por_jid, key);
+    if (prev != NULL) {
+        free(prev);
+    }
+    dictionary_put(scripts_por_jid, key, strdup(path_script != NULL ? path_script : ""));
+    pthread_mutex_unlock(&mutex_scripts);
+}
+
+static char* placa_resolver_path_script(uint32_t jid) {
+    char key[32];
+    snprintf(key, sizeof(key), "%u", jid);
+
+    char* script_registrado = NULL;
+    pthread_mutex_lock(&mutex_scripts);
+    if (scripts_por_jid != NULL) {
+        char* val = dictionary_get(scripts_por_jid, key);
+        if (val != NULL && strlen(val) > 0) {
+            script_registrado = strdup(val);
+        }
+    }
+    pthread_mutex_unlock(&mutex_scripts);
+
+    char* path_base = NULL;
+    if (placa_config != NULL && config_has_property(placa_config, "PATH_INSTRUCCIONES")) {
+        path_base = config_get_string_value(placa_config, "PATH_INSTRUCCIONES");
+    }
+
+    if (script_registrado != NULL) {
+        if (access(script_registrado, R_OK) == 0) {
+            return script_registrado;
+        }
+
+        if (path_base != NULL) {
+            char buffer[512];
+            size_t len_base = strlen(path_base);
+            if (len_base > 0 && path_base[len_base - 1] == '/') {
+                snprintf(buffer, sizeof(buffer), "%s%s", path_base, script_registrado);
+            } else {
+                snprintf(buffer, sizeof(buffer), "%s/%s", path_base, script_registrado);
+            }
+            if (access(buffer, R_OK) == 0) {
+                free(script_registrado);
+                return strdup(buffer);
+            }
+        }
+        return script_registrado;
+    }
+
+    if (path_base != NULL) {
+        char buffer[512];
+        size_t len_base = strlen(path_base);
+        const char* sep = (len_base > 0 && path_base[len_base - 1] == '/') ? "" : "/";
+
+        snprintf(buffer, sizeof(buffer), "%s%sjob_%u.asm", path_base, sep, jid);
+        if (access(buffer, R_OK) == 0) return strdup(buffer);
+
+        snprintf(buffer, sizeof(buffer), "%s%sjob%u.asm", path_base, sep, jid);
+        if (access(buffer, R_OK) == 0) return strdup(buffer);
+
+        snprintf(buffer, sizeof(buffer), "%s%s%u.asm", path_base, sep, jid);
+        if (access(buffer, R_OK) == 0) return strdup(buffer);
+
+        snprintf(buffer, sizeof(buffer), "%s%sjob_%u.asm", path_base, sep, jid);
+        return strdup(buffer);
+    }
+
+    char buffer[128];
+    snprintf(buffer, sizeof(buffer), "/home/utnso/scripts/job_%u.asm", jid);
+    return strdup(buffer);
+}
+
+char* placa_obtener_instruccion(uint32_t jid, uint32_t pc) {
+    char* path_archivo = placa_resolver_path_script(jid);
+    FILE* f = fopen(path_archivo, "r");
+    if (f == NULL) {
+        log_warning(placa_logger, "No se pudo abrir el archivo de pseudocódigo '%s' para JID %u", path_archivo, jid);
+        free(path_archivo);
+        return strdup("EXIT");
+    }
+    free(path_archivo);
+
+    char* linea = NULL;
+    size_t len = 0;
+    uint32_t linea_actual = 0;
+    char* instruccion_encontrada = NULL;
+
+    while (getline(&linea, &len, f) != -1) {
+        if (linea_actual == pc) {
+            size_t l = strlen(linea);
+            while (l > 0 && (linea[l - 1] == '\n' || linea[l - 1] == '\r')) {
+                linea[--l] = '\0';
+            }
+            string_trim(&linea);
+            instruccion_encontrada = strdup(linea);
+            break;
+        }
+        linea_actual++;
+    }
+
+    free(linea);
+    fclose(f);
+
+    if (instruccion_encontrada == NULL) {
+        instruccion_encontrada = strdup("EXIT");
+    }
+
+    return instruccion_encontrada;
+}
+
+==> placa/src/placa_utils.h <==
+#ifndef PLACA_UTILS_H_
+#define PLACA_UTILS_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <commons/config.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <commons/collections/dictionary.h>
+#include <utils/utils.h>
+
+// --- Estructuras para clientes ---
+typedef struct {
+    int      socket;
+    t_modulo modulo;
+    char     nombre[32];
+} t_cliente_placa;
+
+// --- Logger ---
+t_log* iniciar_placa_logger(char* log_level);
+
+// --- Conexiones y Servidor Multihilo ---
+int   iniciar_servidor_placa(t_config* config, t_log* logger);
+void* escuchar_conexiones(void* arg);
+void* atender_cliente(void* arg);
+
+// --- Gestión de Scripts e Instrucciones ---
+void   placa_inicializar_estructuras(void);
+void   placa_destruir_estructuras(void);
+void   placa_registrar_job(uint32_t jid, const char* path_script);
+char*  placa_obtener_instruccion(uint32_t jid, uint32_t pc);
+
+#endif
+
+==> core/src/core_utils.c <==
+#include "core_utils.h"
+
+// --- Validación y Logger ---
+
+bool es_numero_valido(const char* str) {
+    if (str == NULL || *str == '\0') {
+        return false;
+    }
+    for (int i = 0; str[i] != '\0'; i++) {
+        if (!isdigit((unsigned char)str[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+t_log* iniciar_core_logger(char* id_core, char* log_level) {
+    char nombre_archivo[64];
+    snprintf(nombre_archivo, sizeof(nombre_archivo), "core_%s.log", id_core);
+
+    char nombre_proceso[64];
+    snprintf(nombre_proceso, sizeof(nombre_proceso), "core_%s", id_core);
+
+    t_log* logger = log_create(nombre_archivo, nombre_proceso, 1, log_level_from_string(log_level));
+    if (logger == NULL) {
+        fprintf(stderr, "Error al crear el archivo de log %s\n", nombre_archivo);
+        exit(EXIT_FAILURE);
+    }
+    return logger;
+}
+
+// --- Conexiones de Red ---
+
+int conectar_a_planificador(t_config* config, t_log* logger) {
+    char* ip = config_get_string_value(config, "IP_PLANIFICADOR");
+    char* puerto = config_get_string_value(config, "PUERTO_PLANIFICADOR");
+
+    int socket_planificador = crear_conexion(ip, puerto, logger);
+    if (socket_planificador == -1) {
+        log_error(logger, "No se pudo establecer conexión con el Planificador en %s:%s", ip, puerto);
+        return -1;
+    }
+
+    enviar_handshake(socket_planificador, CORE);
+    log_info(logger, "## Conectado a Planificador exitosamente");
+    return socket_planificador;
+}
+
+int conectar_a_placa(t_config* config, t_log* logger) {
+    char* ip = config_get_string_value(config, "IP_PLACA");
+    char* puerto = config_get_string_value(config, "PUERTO_PLACA");
+
+    int socket_placa = crear_conexion(ip, puerto, logger);
+    if (socket_placa == -1) {
+        log_warning(logger, "No se pudo conectar a la Placa en %s:%s (módulo no disponible actualmente).", ip, puerto);
+        return -1;
+    }
+
+    enviar_handshake(socket_placa, CORE);
+    log_info(logger, "## Conectado a Placa exitosamente");
+    return socket_placa;
+}
+
+void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger) {
+    char mensaje[128];
+    snprintf(mensaje, sizeof(mensaje), "hola desde Core ID %s", id_core);
+
+    enviar_mensaje(mensaje, socket_destino);
+    log_debug(logger, "Paquete de prueba enviado a %s: '%s'", nombre_destino, mensaje);
+}
+
+// --- Registros y Operandos ---
+
+bool core_leer_registro(const t_registros_core* regs, const char* nombre_reg, uint32_t* valor_out) {
+    if (regs == NULL || nombre_reg == NULL || valor_out == NULL) return false;
+    if (strcasecmp(nombre_reg, "PC") == 0) { *valor_out = regs->pc; return true; }
+    if (strcasecmp(nombre_reg, "P0") == 0) { *valor_out = regs->p0; return true; }
+    if (strcasecmp(nombre_reg, "P1") == 0) { *valor_out = regs->p1; return true; }
+    if (strcasecmp(nombre_reg, "P2") == 0) { *valor_out = regs->p2; return true; }
+    if (strcasecmp(nombre_reg, "P3") == 0) { *valor_out = regs->p3; return true; }
+    if (strcasecmp(nombre_reg, "P4") == 0) { *valor_out = regs->p4; return true; }
+    if (strcasecmp(nombre_reg, "P5") == 0) { *valor_out = regs->p5; return true; }
+    if (strcasecmp(nombre_reg, "AX") == 0) { *valor_out = regs->ax; return true; }
+    if (strcasecmp(nombre_reg, "BX") == 0) { *valor_out = regs->bx; return true; }
+    if (strcasecmp(nombre_reg, "CX") == 0) { *valor_out = regs->cx; return true; }
+    if (strcasecmp(nombre_reg, "DX") == 0) { *valor_out = regs->dx; return true; }
+    if (strcasecmp(nombre_reg, "E1") == 0) { *valor_out = regs->e1; return true; }
+    if (strcasecmp(nombre_reg, "E2") == 0) { *valor_out = regs->e2; return true; }
+    if (strcasecmp(nombre_reg, "E3") == 0) { *valor_out = regs->e3; return true; }
+    return false;
+}
+
+bool core_escribir_registro(t_registros_core* regs, const char* nombre_reg, uint32_t valor) {
+    if (regs == NULL || nombre_reg == NULL) return false;
+    if (strcasecmp(nombre_reg, "PC") == 0) { regs->pc = valor; return true; }
+    if (strcasecmp(nombre_reg, "P0") == 0) { regs->p0 = valor; return true; }
+    if (strcasecmp(nombre_reg, "P1") == 0) { regs->p1 = valor; return true; }
+    if (strcasecmp(nombre_reg, "P2") == 0) { regs->p2 = valor; return true; }
+    if (strcasecmp(nombre_reg, "P3") == 0) { regs->p3 = valor; return true; }
+    if (strcasecmp(nombre_reg, "P4") == 0) { regs->p4 = valor; return true; }
+    if (strcasecmp(nombre_reg, "P5") == 0) { regs->p5 = valor; return true; }
+    if (strcasecmp(nombre_reg, "AX") == 0) { regs->ax = valor; return true; }
+    if (strcasecmp(nombre_reg, "BX") == 0) { regs->bx = valor; return true; }
+    if (strcasecmp(nombre_reg, "CX") == 0) { regs->cx = valor; return true; }
+    if (strcasecmp(nombre_reg, "DX") == 0) { regs->dx = valor; return true; }
+    if (strcasecmp(nombre_reg, "E1") == 0) { regs->e1 = valor; return true; }
+    if (strcasecmp(nombre_reg, "E2") == 0) { regs->e2 = valor; return true; }
+    if (strcasecmp(nombre_reg, "E3") == 0) { regs->e3 = valor; return true; }
+    return false;
+}
+
+bool core_obtener_valor_operando(const t_registros_core* regs, const char* operando, uint32_t* valor_out) {
+    if (regs == NULL || operando == NULL || valor_out == NULL) return false;
+
+    if (core_leer_registro(regs, operando, valor_out)) {
+        return true;
+    }
+
+    char* endptr = NULL;
+    errno = 0;
+    unsigned long val = strtoul(operando, &endptr, 10);
+    if (endptr != operando && *endptr == '\0' && errno == 0) {
+        *valor_out = (uint32_t)val;
+        return true;
+    }
+
+    return false;
+}
+
+static int parsear_tokens_linea(const char* str, char tokens[][64], int max_tokens) {
+    int count = 0;
+    const char* p = str;
+    while (*p != '\0' && count < max_tokens) {
+        while (*p != '\0' && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p != '\0' && !isspace((unsigned char)*p)) p++;
+        int len = p - start;
+        if (len >= 64) len = 63;
+        strncpy(tokens[count], start, len);
+        tokens[count][len] = '\0';
+        count++;
+    }
+    return count;
+}
+
+t_core_resultado_instruccion core_ejecutar_instruccion(t_contexto_ejecucion* contexto,
+                                                     const char* linea_instruccion,
+                                                     bool* pc_modificado,
+                                                     t_log* logger) {
+    if (pc_modificado != NULL) {
+        *pc_modificado = false;
+    }
+
+    if (contexto == NULL || linea_instruccion == NULL) {
+        return CORE_RESULT_ERROR;
+    }
+
+    char tokens[8][64];
+    int cant_tokens = parsear_tokens_linea(linea_instruccion, tokens, 8);
+    if (cant_tokens == 0) {
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    const char* instruccion = tokens[0];
+
+    // Construir string de parámetros
+    char parametros_str[192] = "";
+    for (int i = 1; i < cant_tokens; i++) {
+        if (i > 1) {
+            strncat(parametros_str, " ", sizeof(parametros_str) - strlen(parametros_str) - 1);
+        }
+        strncat(parametros_str, tokens[i], sizeof(parametros_str) - strlen(parametros_str) - 1);
+    }
+
+    // Log obligatorio de ejecución
+    log_info(logger, "## JID: %u - Ejecutando: %s - %s", contexto->jid, instruccion, parametros_str);
+
+    if (strcasecmp(instruccion, "NOOP") == 0) {
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "SET") == 0) {
+        if (cant_tokens >= 3) {
+            uint32_t val = 0;
+            if (core_obtener_valor_operando(&contexto->registros, tokens[2], &val)) {
+                if (!core_escribir_registro(&contexto->registros, tokens[1], val)) {
+                    log_warning(logger, "Error en SET: registro destino inválido '%s'", tokens[1]);
+                }
+            } else {
+                log_warning(logger, "Error en SET: operando inválido '%s'", tokens[2]);
+            }
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "SUM") == 0) {
+        if (cant_tokens >= 3) {
+            uint32_t val_dest = 0, val_op = 0;
+            if (core_leer_registro(&contexto->registros, tokens[1], &val_dest) &&
+                core_obtener_valor_operando(&contexto->registros, tokens[2], &val_op)) {
+                core_escribir_registro(&contexto->registros, tokens[1], val_dest + val_op);
+            } else {
+                log_warning(logger, "Error en SUM: parámetros inválidos '%s' '%s'", tokens[1], tokens[2]);
+            }
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "SUB") == 0) {
+        if (cant_tokens >= 3) {
+            uint32_t val_dest = 0, val_op = 0;
+            if (core_leer_registro(&contexto->registros, tokens[1], &val_dest) &&
+                core_obtener_valor_operando(&contexto->registros, tokens[2], &val_op)) {
+                core_escribir_registro(&contexto->registros, tokens[1], val_dest - val_op);
+            } else {
+                log_warning(logger, "Error en SUB: parámetros inválidos '%s' '%s'", tokens[1], tokens[2]);
+            }
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "JNZ") == 0) {
+        if (cant_tokens >= 3) {
+            uint32_t cond = 0;
+            uint32_t target_pc = 0;
+            bool ok_cond = core_obtener_valor_operando(&contexto->registros, tokens[1], &cond);
+            bool ok_target = core_obtener_valor_operando(&contexto->registros, tokens[2], &target_pc);
+            if (ok_cond && ok_target && cond != 0) {
+                contexto->registros.pc = target_pc;
+                if (pc_modificado != NULL) {
+                    *pc_modificado = true;
+                }
+            }
+        }
+        return CORE_RESULT_CONTINUAR;
+    }
+
+    if (strcasecmp(instruccion, "EXIT") == 0) {
+        return CORE_RESULT_EXIT;
+    }
+
+    log_warning(logger, "Instrucción no soportada en Checkpoint 2: %s", instruccion);
+    return CORE_RESULT_CONTINUAR;
+}
+
+// --- Interrupciones ---
+
+static volatile bool interrupcion_pendiente_flag = false;
+
+void core_set_interrupcion_pendiente(bool pendiente) {
+    interrupcion_pendiente_flag = pendiente;
+}
+
+bool core_hay_interrupcion(int socket_planificador, t_log* logger) {
+    if (interrupcion_pendiente_flag) {
+        interrupcion_pendiente_flag = false;
+        log_info(logger, "## Interrupción recibida");
+        return true;
+    }
+
+    if (socket_planificador <= 0) {
+        return false;
+    }
+
+    int cod_op = 0;
+    ssize_t bytes = recv(socket_planificador, &cod_op, sizeof(int), MSG_DONTWAIT | MSG_PEEK);
+    if (bytes == (ssize_t)sizeof(int) && cod_op == INTERRUPCION) {
+        recv(socket_planificador, &cod_op, sizeof(int), 0);
+        t_buffer* buf = recibir_buffer(socket_planificador);
+        if (buf != NULL) {
+            eliminar_buffer(buf);
+        }
+        log_info(logger, "## Interrupción recibida");
+        return true;
+    }
+
+    return false;
+}
+
+// --- Ciclo de Instrucción Completo ---
+
+t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto,
+                                                int socket_planificador,
+                                                int socket_placa,
+                                                t_log* logger) {
+    t_motivo_desalojo motivo = MOTIVO_EXIT;
+
+    while (1) {
+        // a. FETCH
+        log_info(logger, "## JID: %u - FETCH - Program Counter: %u", contexto->jid, contexto->registros.pc);
+
+        char* linea = NULL;
+        if (socket_placa != -1) {
+            enviar_fetch_instruccion(socket_placa, contexto->jid, contexto->registros.pc);
+            linea = recibir_respuesta_instruccion(socket_placa);
+            if (linea == NULL) {
+                log_error(logger, "Error al recibir instrucción de Placa para JID %u, PC %u",
+                          contexto->jid, contexto->registros.pc);
+                motivo = MOTIVO_EXIT;
+                break;
+            }
+        } else {
+            linea = strdup("EXIT");
+        }
+
+        // b & c. DECODE y EXECUTE
+        bool pc_modificado = false;
+        t_core_resultado_instruccion resultado = core_ejecutar_instruccion(contexto, linea, &pc_modificado, logger);
+        free(linea);
+
+        if (resultado == CORE_RESULT_EXIT) {
+            motivo = MOTIVO_EXIT;
+            break;
+        }
+
+        // d. ACTUALIZAR PC
+        if (!pc_modificado) {
+            contexto->registros.pc++;
+        }
+
+        // e. CHECK INTERRUPT
+        if (core_hay_interrupcion(socket_planificador, logger)) {
+            motivo = MOTIVO_QUANTUM;
+            break;
+        }
+    }
+
+    return motivo;
+}
+
+==> core/src/core_utils.h <==
+#ifndef CORE_UTILS_H_
+#define CORE_UTILS_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <string.h>
+#include <commons/config.h>
+#include <commons/log.h>
+#include <utils/utils.h>
+
+// --- Validación y Logger ---
+bool es_numero_valido(const char* str);
+t_log* iniciar_core_logger(char* id_core, char* log_level);
+
+// --- Conexiones de Red ---
+int conectar_a_planificador(t_config* config, t_log* logger);
+int conectar_a_placa(t_config* config, t_log* logger);
+void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger);
+
+// --- Registros y Operandos ---
+bool core_leer_registro(const t_registros_core* regs, const char* nombre_reg, uint32_t* valor_out);
+bool core_escribir_registro(t_registros_core* regs, const char* nombre_reg, uint32_t valor);
+bool core_obtener_valor_operando(const t_registros_core* regs, const char* operando, uint32_t* valor_out);
+
+// --- Ejecución de Instrucciones ---
+typedef enum {
+    CORE_RESULT_CONTINUAR,
+    CORE_RESULT_EXIT,
+    CORE_RESULT_ERROR
+} t_core_resultado_instruccion;
+
+t_core_resultado_instruccion core_ejecutar_instruccion(t_contexto_ejecucion* contexto,
+                                                     const char* linea_instruccion,
+                                                     bool* pc_modificado,
+                                                     t_log* logger);
+
+// --- Interrupciones ---
+void core_set_interrupcion_pendiente(bool pendiente);
+bool core_hay_interrupcion(int socket_planificador, t_log* logger);
+
+// --- Ciclo de Instrucción Completo ---
+t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto,
+                                                int socket_planificador,
+                                                int socket_placa,
+                                                t_log* logger);
+
+#endif
+
+==> core/src/main.c <==
+#include "main.h"
+
+int main(int argc, char* argv[]) {
+    if (argc < 3) {
+        fprintf(stderr, "Error de uso. Forma esperada: %s [Path Config] [ID Core]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    char* path_config = argv[1];
+    char* id_core = argv[2];
+    
+    if (!es_numero_valido(id_core)) {
+        fprintf(stderr, "Error: El ID del Core debe ser un valor numérico. Recibido: '%s'\n", id_core);
+        return EXIT_FAILURE;
+    }   
+
+    t_config* config = iniciar_config(path_config);
+    char* log_level = config_get_string_value(config, "LOG_LEVEL");
+    t_log* logger = iniciar_core_logger(id_core, log_level);
+
+    log_debug(logger, "Iniciando Core ID %s con archivo de configuración %s...", id_core, path_config);
+
+    int socket_planificador = conectar_a_planificador(config, logger);
+    if (socket_planificador == -1) {
+        log_error(logger, "No se pudo conectar al Planificador. Abortando...");
+        config_destroy(config);
+        log_destroy(logger);
+        return EXIT_FAILURE;
+    }
+
+    int socket_placa = conectar_a_placa(config, logger);
+
+    while (1) {
+        int cod_op = 0;
+        if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(logger, "Planificador desconectado. Finalizando ejecución del Core ID %s...", id_core);
+            break;
+        }
+
+        switch (cod_op) {
+            case DESPACHO_JOB: {
+                t_buffer* buffer = recibir_buffer(socket_planificador);
+                if (buffer == NULL) {
+                    log_error(logger, "Error al recibir buffer de DESPACHO_JOB");
+                    break;
+                }
+
+                t_contexto_ejecucion* contexto = deserializar_contexto(buffer->stream);
+                eliminar_buffer(buffer);
+
+                if (contexto == NULL) {
+                    log_error(logger, "Error al deserializar contexto de ejecución");
+                    break;
+                }
+
+                log_debug(logger, "Job %u despachado a Core ID %s (PC inicial: %u)",
+                          contexto->jid, id_core, contexto->registros.pc);
+
+                t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(contexto,
+                                                                          socket_planificador,
+                                                                          socket_placa,
+                                                                          logger);
+
+                enviar_desalojo_job(socket_planificador, contexto, motivo);
+                contexto_destroy(contexto);
+                break;
+            }
+            case MENSAJE: {
+                t_buffer* buffer = recibir_buffer(socket_planificador);
+                if (buffer != NULL) {
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            default:
+                log_warning(logger, "Operación inesperada desde Planificador: %d", cod_op);
+                break;
+        }
+    }
+
+    log_debug(logger, "Cerrando conexiones y finalizando Core ID %s...", id_core);
+    liberar_conexion(socket_planificador);
+    if (socket_placa != -1) {
+        liberar_conexion(socket_placa);
+    }
+
+    config_destroy(config);
+    log_destroy(logger);
+
+    return 0;
+}
+
+==> core/src/main.h <==
+#ifndef MAIN_H_
+#define MAIN_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <readline/readline.h>
+#include <commons/log.h>
+#include <utils/utils.h>
+#include "core_utils.h"
+
+#endif
+
+==> storage/src/consola.c <==
+#include "consola.h"
+#include "main.h"
+
+#include <readline/history.h>
+
+// WRITE acepta hasta 20 bytes (40 dígitos hexa)
+#define WRITE_MAX_BYTES 20
+
+static const char* mensaje_resultado(t_fs_resultado resultado) {
+    switch (resultado) {
+        case FS_OK:                     return "OK";
+        case FS_ERROR_NO_EXISTE:        return "el checkpoint no existe";
+        case FS_ERROR_SIN_ESPACIO:      return "falta de espacio en FAT";
+        case FS_ERROR_DIRECTORIO_LLENO: return "directorio lleno";
+        case FS_ERROR_NOMBRE_INVALIDO:  return "nombre inválido (1 a 22 caracteres)";
+        case FS_ERROR_IO:               return "error de lectura/escritura en el volumen";
+    }
+    return "error desconocido";
+}
+
+// Valor de un dígito hexa, o -1 si no lo es
+static int valor_hexa(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void mostrar_ayuda(void) {
+    printf("Comandos disponibles:\n");
+    printf("  INFO                                 contenido del superbloque\n");
+    printf("  LS                                   entradas del directorio\n");
+    printf("  CAT <CheckpointName> <cantBytes>     primeros cantBytes en hexadecimal\n");
+    printf("  WRITE <CheckpointName> <hexaContent> escribe/crea con hasta %d bytes hexa\n", WRITE_MAX_BYTES);
+    printf("  RM <CheckpointName>                  borra el checkpoint\n");
+}
+
+static void comando_info(void) {
+    t_superbloque sb;
+    if (!fs_leer_superbloque(storage_fs, &sb)) {
+        printf("INFO: no se pudo leer el superbloque\n");
+        return;
+    }
+    printf("Superbloque:\n");
+    printf("  Firma:                  %.*s\n", FS_MAGIC_LEN, sb.firma);
+    printf("  Tamaño de bloque:       %u bytes\n", sb.tam_bloque);
+    printf("  Cantidad de bloques:    %u\n", sb.cant_bloques);
+    printf("  Bloques del directorio: %u\n", sb.bloques_directorio);
+}
+
+static void comando_ls(void) {
+    t_list* entradas = fs_listar_directorio(storage_fs);
+
+    printf("%-8s  %-22s  %10s  %14s\n", "ESTADO", "NOMBRE", "BYTES", "BLOQUE INICIAL");
+    for (int i = 0; i < list_size(entradas); i++) {
+        t_entrada_directorio* e = list_get(entradas, i);
+        printf("%-8s  %-22s  %10u  %14u\n",
+               e->estado == FS_ENTRADA_OCUPADA ? "OCUPADA" : "LIBRE",
+               e->nombre, e->tamanio, e->bloque_inicial);
+    }
+    printf("%d de %u entradas ocupadas\n", list_size(entradas), storage_fs->cant_entradas_dir);
+
+    list_destroy_and_destroy_elements(entradas, free);
+}
+
+static void comando_cat(char* nombre, char* cant_bytes_str) {
+    char* fin;
+    long cant_bytes = strtol(cant_bytes_str, &fin, 10);
+    if (*fin != '\0' || cant_bytes <= 0) {
+        printf("CAT: cantBytes debe ser un entero positivo\n");
+        return;
+    }
+    uint32_t max_bytes = (cant_bytes > (long) UINT32_MAX) ? UINT32_MAX : (uint32_t) cant_bytes;
+
+    void* contenido = NULL;
+    uint32_t leidos = 0;
+    uint32_t tamanio_total = 0;
+    t_fs_resultado resultado = fs_cargar(storage_fs, nombre, max_bytes, &contenido, &leidos, &tamanio_total);
+    if (resultado != FS_OK) {
+        printf("CAT %s: %s\n", nombre, mensaje_resultado(resultado));
+        return;
+    }
+
+    // 16 bytes por línea, con el offset al principio
+    uint8_t* bytes = contenido;
+    for (uint32_t i = 0; i < leidos; i++) {
+        if (i % 16 == 0) printf("%s%08X: ", i == 0 ? "" : "\n", i);
+        printf("%02X ", bytes[i]);
+    }
+    printf("\n%u de %u bytes\n", leidos, tamanio_total);
+
+    free(contenido);
+}
+
+static void comando_write(char* nombre, char* hexa) {
+    size_t largo = strlen(hexa);
+    if (largo == 0 || largo % 2 != 0 || largo > WRITE_MAX_BYTES * 2) {
+        printf("WRITE: hexaContent debe tener una cantidad par de dígitos, hasta %d bytes\n", WRITE_MAX_BYTES);
+        return;
+    }
+
+    // Cada par de dígitos hexa es un byte
+    uint8_t bytes[WRITE_MAX_BYTES];
+    for (size_t i = 0; i < largo / 2; i++) {
+        int alto = valor_hexa(hexa[2 * i]);
+        int bajo = valor_hexa(hexa[2 * i + 1]);
+        if (alto < 0 || bajo < 0) {
+            printf("WRITE: '%c%c' no es un byte hexadecimal válido\n", hexa[2 * i], hexa[2 * i + 1]);
+            return;
+        }
+        bytes[i] = (uint8_t) (alto * 16 + bajo);
+    }
+
+    t_fs_resultado resultado = fs_guardar(storage_fs, nombre, bytes, (uint32_t) (largo / 2));
+    if (resultado == FS_OK) {
+        printf("WRITE %s: %zu bytes escritos\n", nombre, largo / 2);
+    } else {
+        printf("WRITE %s: %s\n", nombre, mensaje_resultado(resultado));
+    }
+}
+
+static void comando_rm(char* nombre) {
+    t_fs_resultado resultado = fs_eliminar(storage_fs, nombre);
+    if (resultado == FS_OK) {
+        printf("RM %s: eliminado\n", nombre);
+    } else {
+        printf("RM %s: %s\n", nombre, mensaje_resultado(resultado));
+    }
+}
+
+static void ejecutar_comando(char* linea) {
+    char** args = string_split(linea, " ");
+    int cant = string_array_size(args);
+    string_to_upper(args[0]);
+
+    if (strcmp(args[0], "INFO") == 0 && cant == 1) {
+        comando_info();
+    } else if (strcmp(args[0], "LS") == 0 && cant == 1) {
+        comando_ls();
+    } else if (strcmp(args[0], "CAT") == 0 && cant == 3) {
+        comando_cat(args[1], args[2]);
+    } else if (strcmp(args[0], "WRITE") == 0 && cant == 3) {
+        comando_write(args[1], args[2]);
+    } else if (strcmp(args[0], "RM") == 0 && cant == 2) {
+        comando_rm(args[1]);
+    } else {
+        mostrar_ayuda();
+    }
+
+    string_array_destroy(args);
+}
+
+void* atender_consola(void* arg) {
+    char* linea;
+    while ((linea = readline("storage> ")) != NULL) {
+        string_trim(&linea);
+        if (!string_is_empty(linea)) {
+            add_history(linea);
+            ejecutar_comando(linea);
+        }
+        free(linea);
+    }
+    return NULL;
+}
+
+==> storage/src/consola.h <==
+#ifndef CONSOLA_H_
+#define CONSOLA_H_
+
+// Consola por stdin: INFO, LS, CAT, WRITE, RM
+void* atender_consola(void* arg);
+
+#endif
+
+==> storage/src/fs.c <==
+#include "fs.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <commons/string.h>
+
+// Mutex único del volumen: cada operación pública lo toma completa
+static pthread_mutex_t mutex_fs = PTHREAD_MUTEX_INITIALIZER;
+
+// bloque_inicial de un checkpoint de 0 bytes (el bloque 0 es el superbloque, nunca es de datos)
+#define FS_SIN_BLOQUES 0
+
+// No hay entrada libre en el directorio
+#define SIN_ENTRADA_LIBRE UINT32_MAX
+
+// Redondeo hacia arriba de una división entera (ceil(a / b)) sin floats.
+static uint32_t div_techo(uint32_t a, uint32_t b) {
+    return (uint32_t) (((uint64_t) a + b - 1) / b);
+}
+
+// Offset en bytes del inicio de un bloque dentro del archivo del volumen.
+static size_t offset_de_bloque(t_filesystem* fs, uint32_t nro_bloque) {
+    return (size_t) nro_bloque * (size_t) fs->tam_bloque;
+}
+
+// Escribe `cantidad` bytes en `offset` del archivo del volumen.
+static bool escribir_en(t_filesystem* fs, size_t offset, const void* datos, size_t cantidad) {
+    if (fseek(fs->archivo, (long) offset, SEEK_SET) != 0) {
+        log_error(fs->logger, "fs: fseek falló en offset %zu (%s)", offset, strerror(errno));
+        return false;
+    }
+    size_t escritos = fwrite(datos, 1, cantidad, fs->archivo);
+    if (escritos != cantidad) {
+        log_error(fs->logger, "fs: fwrite escribió %zu de %zu bytes en offset %zu",
+                  escritos, cantidad, offset);
+        return false;
+    }
+    return true;
+}
+
+// Lee `cantidad` bytes desde `offset` del archivo del volumen.
+static bool leer_de(t_filesystem* fs, size_t offset, void* destino, size_t cantidad) {
+    if (fseek(fs->archivo, (long) offset, SEEK_SET) != 0) {
+        log_error(fs->logger, "fs: fseek falló en offset %zu (%s)", offset, strerror(errno));
+        return false;
+    }
+    size_t leidos = fread(destino, 1, cantidad, fs->archivo);
+    if (leidos != cantidad) {
+        log_error(fs->logger, "fs: fread leyó %zu de %zu bytes en offset %zu",
+                  leidos, cantidad, offset);
+        return false;
+    }
+    return true;
+}
+
+// Offset en bytes de la entrada `indice` de la FAT (arranca donde arranca su región).
+static size_t offset_entrada_fat(t_filesystem* fs, uint32_t indice) {
+    return offset_de_bloque(fs, fs->bloque_fat) + (size_t) indice * FS_ENTRADA_FAT_SIZE;
+}
+
+// Offset en bytes de la entrada `indice` del directorio.
+static size_t offset_entrada_dir(t_filesystem* fs, uint32_t indice) {
+    return offset_de_bloque(fs, fs->bloque_directorio) + (size_t) indice * FS_ENTRADA_DIR_SIZE;
+}
+
+static bool calcular_layout(t_filesystem* fs) {
+    // La FAT tiene una entrada (uint32_t) por cada bloque del FS.
+    size_t bytes_fat = (size_t) fs->cant_bloques * FS_ENTRADA_FAT_SIZE;
+    fs->bloques_fat = div_techo((uint32_t) bytes_fat, fs->tam_bloque);
+
+    fs->bloque_superbloque = 0;
+    fs->bloque_fat         = 1;
+    fs->bloque_directorio  = fs->bloque_fat + fs->bloques_fat;
+    fs->bloque_datos       = fs->bloque_directorio + fs->bloques_directorio;
+
+    // Metadata = superbloque + FAT + directorio. El resto son datos.
+    uint32_t bloques_metadata = 1 + fs->bloques_fat + fs->bloques_directorio;
+    if (bloques_metadata >= fs->cant_bloques) {
+        log_error(fs->logger,
+                  "fs: la metadata (%u bloques) no entra en el FS (%u bloques). "
+                  "Revisar CANT_BLOQUES / TAM_BLOQUE / BLOQUES_DIRECTORIO.",
+                  bloques_metadata, fs->cant_bloques);
+        return false;
+    }
+    fs->cant_bloques_datos = fs->cant_bloques - bloques_metadata;
+
+    // Cantidad de entradas de directorio que entran en su región.
+    size_t bytes_dir = (size_t) fs->bloques_directorio * fs->tam_bloque;
+    fs->cant_entradas_dir = (uint32_t) (bytes_dir / FS_ENTRADA_DIR_SIZE);
+
+    fs->tam_volumen = (size_t) fs->cant_bloques * fs->tam_bloque;
+    return true;
+}
+
+// Formateo del volumen
+
+// Escribe el bloque 0: superbloque + padding de ceros hasta completar el bloque.
+static bool escribir_superbloque(t_filesystem* fs) {
+    uint8_t* bloque = calloc(1, fs->tam_bloque);
+    if (bloque == NULL) {
+        log_error(fs->logger, "fs: sin memoria para el superbloque");
+        return false;
+    }
+
+    t_superbloque* sb = (t_superbloque*) bloque;
+    // La firma ocupa 11 bytes SIN '\0' final: memcpy en vez de strcpy.
+    memcpy(sb->firma, FS_MAGIC, FS_MAGIC_LEN);
+    sb->tam_bloque         = fs->tam_bloque;
+    sb->cant_bloques       = fs->cant_bloques;
+    sb->bloques_directorio = fs->bloques_directorio;
+
+    bool ok = escribir_en(fs, offset_de_bloque(fs, fs->bloque_superbloque), bloque, fs->tam_bloque);
+    free(bloque);
+    return ok;
+}
+
+// Escribe la FAT completa
+static bool escribir_fat_inicial(t_filesystem* fs) {
+    // Reservamos la región de la FAT alineada a bloque (rellena con ceros).
+    size_t bytes_fat_region = (size_t) fs->bloques_fat * fs->tam_bloque;
+    uint32_t* fat = calloc(1, bytes_fat_region);
+    if (fat == NULL) {
+        log_error(fs->logger, "fs: sin memoria para la FAT (%zu bytes)", bytes_fat_region);
+        return false;
+    }
+
+    // Una entrada por cada bloque del FS
+    for (uint32_t i = 0; i < fs->cant_bloques; i++) {
+        if (i < fs->bloque_datos) {
+            fat[i] = FS_BLOQUE_RESERVADO;
+        } else {
+            fat[i] = FS_BLOQUE_LIBRE;
+        }
+    }
+    // Las posiciones sobrantes del último bloque de la FAT (más allá de
+    // cant_bloques) ya quedaron en 0 por el calloc.
+
+    bool ok = escribir_en(fs, offset_de_bloque(fs, fs->bloque_fat), fat, bytes_fat_region);
+    free(fat);
+    return ok;
+}
+
+// Escribe el directorio completo con todas las entradas libres.
+static bool escribir_directorio_inicial(t_filesystem* fs) {
+    size_t bytes_dir_region = (size_t) fs->bloques_directorio * fs->tam_bloque;
+    // calloc deja todo en 0: estado = FS_ENTRADA_LIBRE, nombre vacío, tam 0, bloque 0.
+    uint8_t* dir = calloc(1, bytes_dir_region);
+    if (dir == NULL) {
+        log_error(fs->logger, "fs: sin memoria para el directorio (%zu bytes)", bytes_dir_region);
+        return false;
+    }
+    bool ok = escribir_en(fs, offset_de_bloque(fs, fs->bloque_directorio), dir, bytes_dir_region);
+    free(dir);
+    return ok;
+}
+
+static bool fs_formatear(t_filesystem* fs) {
+    log_info(fs->logger, "## Formateando filesystem: %u bloques de %u bytes "
+             "(FAT: %u bloques, Directorio: %u bloques, Datos: %u bloques)",
+             fs->cant_bloques, fs->tam_bloque, fs->bloques_fat,
+             fs->bloques_directorio, fs->cant_bloques_datos);
+
+    if (!escribir_superbloque(fs))        return false;
+    if (!escribir_fat_inicial(fs))        return false;
+    if (!escribir_directorio_inicial(fs)) return false;
+
+    fflush(fs->archivo);
+    log_info(fs->logger, "## Filesystem formateado correctamente en %s", fs->path_volumen);
+    return true;
+}
+
+// Montaje / desmontaje
+
+// Lee los parámetros de formato desde la config del Storage.
+static bool cargar_parametros(t_filesystem* fs, t_config* config) {
+    if (!config_has_property(config, "TAM_BLOQUE") ||
+        !config_has_property(config, "CANT_BLOQUES") ||
+        !config_has_property(config, "BLOQUES_DIRECTORIO") ||
+        !config_has_property(config, "RETARDO_ACCESO_BLOQUE") ||
+        !config_has_property(config, "PATH_STORAGE")) {
+        log_error(fs->logger, "fs: faltan claves de config (se requieren TAM_BLOQUE, CANT_BLOQUES, "
+                  "BLOQUES_DIRECTORIO, RETARDO_ACCESO_BLOQUE, PATH_STORAGE)");
+        return false;
+    }
+
+    fs->tam_bloque         = (uint32_t) config_get_int_value(config, "TAM_BLOQUE");
+    fs->cant_bloques       = (uint32_t) config_get_int_value(config, "CANT_BLOQUES");
+    fs->bloques_directorio = (uint32_t) config_get_int_value(config, "BLOQUES_DIRECTORIO");
+    fs->retardo_acceso     = (uint32_t) config_get_int_value(config, "RETARDO_ACCESO_BLOQUE");
+
+    if (fs->tam_bloque == 0 || fs->cant_bloques == 0 || fs->bloques_directorio == 0) {
+        log_error(fs->logger, "fs: TAM_BLOQUE, CANT_BLOQUES y BLOQUES_DIRECTORIO deben ser > 0");
+        return false;
+    }
+    // Una entrada de FAT (4 bytes) y una de directorio (32 bytes) deben entrar en un bloque.
+    if (fs->tam_bloque < FS_ENTRADA_DIR_SIZE) {
+        log_error(fs->logger, "fs: TAM_BLOQUE (%u) es menor que una entrada de directorio (%d bytes)",
+                  fs->tam_bloque, FS_ENTRADA_DIR_SIZE);
+        return false;
+    }
+
+    // Ruta del archivo del volumen dentro del PATH_STORAGE.
+    char* path_storage = config_get_string_value(config, "PATH_STORAGE");
+    bool termina_en_barra = string_ends_with(path_storage, "/");
+    fs->path_volumen = string_from_format("%s%sbloques.dat",
+                                          path_storage, termina_en_barra ? "" : "/");
+    return true;
+}
+
+// Estado del archivo del volumen al iniciar.
+typedef enum {
+    VOLUMEN_NO_EXISTE,   // hay que crearlo y formatearlo (p.26)
+    VOLUMEN_VALIDO,      // existe y tiene la firma FAT32_TRAIN: se monta
+    VOLUMEN_INVALIDO     // existe pero no tiene firma válida: error, no se toca
+} t_estado_volumen;
+
+// Chequea si el archivo del volumen ya existe y tiene una firma válida.
+static t_estado_volumen estado_volumen(t_filesystem* fs) {
+    FILE* f = fopen(fs->path_volumen, "rb");
+    if (f == NULL) {
+        return VOLUMEN_NO_EXISTE;
+    }
+
+    char firma[FS_MAGIC_LEN];
+    size_t leidos = fread(firma, 1, FS_MAGIC_LEN, f);
+    fclose(f);
+
+    if (leidos != FS_MAGIC_LEN || memcmp(firma, FS_MAGIC, FS_MAGIC_LEN) != 0) {
+        return VOLUMEN_INVALIDO;
+    }
+    return VOLUMEN_VALIDO;
+}
+
+// Compara el superbloque del volumen existente con los valores del config. Si no coinciden, loguea los datos del volumen y los valores a poner en el config
+static bool superbloque_coincide_con_config(t_filesystem* fs) {
+    t_superbloque sb;
+    if (!fs_leer_superbloque(fs, &sb)) {
+        log_error(fs->logger, "fs: no se pudo leer el superbloque de %s", fs->path_volumen);
+        return false;
+    }
+
+    if (sb.tam_bloque         == fs->tam_bloque &&
+        sb.cant_bloques       == fs->cant_bloques &&
+        sb.bloques_directorio == fs->bloques_directorio) {
+        return true;
+    }
+
+    log_error(fs->logger, "fs: el volumen %s no coincide con el archivo de configuración",
+              fs->path_volumen);
+    log_error(fs->logger, "fs:   TAM_BLOQUE         -> volumen: %u | config: %u",
+              sb.tam_bloque, fs->tam_bloque);
+    log_error(fs->logger, "fs:   CANT_BLOQUES       -> volumen: %u | config: %u",
+              sb.cant_bloques, fs->cant_bloques);
+    log_error(fs->logger, "fs:   BLOQUES_DIRECTORIO -> volumen: %u | config: %u",
+              sb.bloques_directorio, fs->bloques_directorio);
+    log_error(fs->logger, "fs: modificar el config con TAM_BLOQUE=%u, CANT_BLOQUES=%u, "
+              "BLOQUES_DIRECTORIO=%u y volver a ejecutar "
+              "(o borrar %s para formatear uno nuevo, perdiendo los checkpoints)",
+              sb.tam_bloque, sb.cant_bloques, sb.bloques_directorio, fs->path_volumen);
+    return false;
+}
+
+t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
+    t_filesystem* fs = calloc(1, sizeof(t_filesystem));
+    if (fs == NULL) return NULL;
+    fs->logger = logger;
+
+    if (!cargar_parametros(fs, config)) {
+        fs_destroy(fs);
+        return NULL;
+    }
+    if (!calcular_layout(fs)) {
+        fs_destroy(fs);
+        return NULL;
+    }
+
+    t_estado_volumen estado = estado_volumen(fs);
+
+    if (estado == VOLUMEN_INVALIDO) {
+        // La spec sólo pide formatear si el archivo NO existe. Si existe pero
+        // no es un FAT32_TRAIN, no lo pisamos: abortamos para no perder datos.
+        log_error(fs->logger, "fs: el archivo %s existe pero no tiene la firma %s",
+                  fs->path_volumen, FS_MAGIC);
+        fs_destroy(fs);
+        return NULL;
+    }
+
+    if (estado == VOLUMEN_NO_EXISTE) {
+        FILE* crear = fopen(fs->path_volumen, "w+b");
+        if (crear == NULL) {
+            log_error(fs->logger, "fs: no se pudo crear el archivo del volumen %s (%s). "
+                      "¿Existe el directorio PATH_STORAGE?",
+                      fs->path_volumen, strerror(errno));
+            fs_destroy(fs);
+            return NULL;
+        }
+        fs->archivo = crear;
+
+        // Pre-dimensionamos el archivo al tamaño total del volumen (todo ceros).
+        if (fseek(fs->archivo, (long) fs->tam_volumen - 1, SEEK_SET) != 0 ||
+            fputc('\0', fs->archivo) == EOF) {
+            log_error(fs->logger, "fs: no se pudo dimensionar el volumen a %zu bytes", fs->tam_volumen);
+            fs_destroy(fs);
+            return NULL;
+        }
+        fflush(fs->archivo);
+
+        if (!fs_formatear(fs)) {
+            fs_destroy(fs);
+            return NULL;
+        }
+    } else {
+        fs->archivo = fopen(fs->path_volumen, "r+b");
+        if (fs->archivo == NULL) {
+            log_error(fs->logger, "fs: no se pudo abrir el volumen existente %s (%s)",
+                      fs->path_volumen, strerror(errno));
+            fs_destroy(fs);
+            return NULL;
+        }
+        if (!superbloque_coincide_con_config(fs)) {
+            fs_destroy(fs);
+            return NULL;
+        }
+        log_info(fs->logger, "## Filesystem montado desde %s (%u bloques de %u bytes)",
+                 fs->path_volumen, fs->cant_bloques, fs->tam_bloque);
+    }
+    return fs;
+}
+
+void fs_destroy(t_filesystem* fs) {
+    if (fs == NULL) return;
+    if (fs->archivo != NULL) {
+        fflush(fs->archivo);
+        fclose(fs->archivo);
+    }
+    free(fs->path_volumen);
+    free(fs);
+}
+
+// Accesores de bajo nivel: cada acceso a una entrada de FAT, una entrada de directorio
+// o un bloque de datos espera RETARDO_ACCESO_BLOQUE
+
+static void esperar_acceso(t_filesystem* fs) {
+    usleep(fs->retardo_acceso * 1000);
+}
+
+// Lee un bloque de datos completo (log obligatorio de acceso a bloque)
+static bool bloque_leer(t_filesystem* fs, const char* nombre, uint32_t nro_bloque, void* destino) {
+    if (nro_bloque < fs->bloque_datos || nro_bloque >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: bloque %u fuera de la región de datos", nro_bloque);
+        return false;
+    }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso Bloque - Checkpoint: %s - Bloque: %u", nombre, nro_bloque);
+    return leer_de(fs, offset_de_bloque(fs, nro_bloque), destino, fs->tam_bloque);
+}
+
+// Escribe un bloque de datos completo (log obligatorio de acceso a bloque)
+static bool bloque_escribir(t_filesystem* fs, const char* nombre, uint32_t nro_bloque, const void* origen) {
+    if (nro_bloque < fs->bloque_datos || nro_bloque >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: bloque %u fuera de la región de datos", nro_bloque);
+        return false;
+    }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso Bloque - Checkpoint: %s - Bloque: %u", nombre, nro_bloque);
+    return escribir_en(fs, offset_de_bloque(fs, nro_bloque), origen, fs->tam_bloque);
+}
+
+// Lee una entrada de la FAT (log obligatorio de acceso a FAT)
+static bool fat_leer(t_filesystem* fs, uint32_t indice, uint32_t* valor) {
+    if (indice >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: FAT índice fuera de rango (%u >= %u)", indice, fs->cant_bloques);
+        return false;
+    }
+    esperar_acceso(fs);
+    if (!leer_de(fs, offset_entrada_fat(fs, indice), valor, FS_ENTRADA_FAT_SIZE)) {
+        return false;
+    }
+    log_info(fs->logger, "## Acceso FAT - Entrada: %u - Valor: 0x%08X", indice, *valor);
+    return true;
+}
+
+// Escribe una entrada de la FAT (log obligatorio de acceso a FAT)
+static bool fat_escribir(t_filesystem* fs, uint32_t indice, uint32_t valor) {
+    if (indice >= fs->cant_bloques) {
+        log_error(fs->logger, "fs: FAT índice fuera de rango (%u >= %u)", indice, fs->cant_bloques);
+        return false;
+    }
+    esperar_acceso(fs);
+    log_info(fs->logger, "## Acceso FAT - Entrada: %u - Valor: 0x%08X", indice, valor);
+    return escribir_en(fs, offset_entrada_fat(fs, indice), &valor, FS_ENTRADA_FAT_SIZE);
+}
+
+static bool directorio_leer(t_filesystem* fs, uint32_t indice, t_entrada_directorio* destino) {
+    if (indice >= fs->cant_entradas_dir) {
+        log_error(fs->logger, "fs: directorio índice fuera de rango (%u >= %u)",
+                  indice, fs->cant_entradas_dir);
+        return false;
+    }
+    esperar_acceso(fs);
+    return leer_de(fs, offset_entrada_dir(fs, indice), destino, FS_ENTRADA_DIR_SIZE);
+}
+
+static bool directorio_escribir(t_filesystem* fs, uint32_t indice, const t_entrada_directorio* origen) {
+    if (indice >= fs->cant_entradas_dir) {
+        log_error(fs->logger, "fs: directorio índice fuera de rango (%u >= %u)",
+                  indice, fs->cant_entradas_dir);
+        return false;
+    }
+    esperar_acceso(fs);
+    return escribir_en(fs, offset_entrada_dir(fs, indice), origen, FS_ENTRADA_DIR_SIZE);
+}
+
+// Helpers de las operaciones (se llaman con mutex_fs tomado)
+
+typedef enum {
+    BUSQUEDA_ENCONTRADA,
+    BUSQUEDA_NO_ENCONTRADA,
+    BUSQUEDA_ERROR
+} t_busqueda;
+
+static bool nombre_valido(const char* nombre) {
+    return nombre != NULL && nombre[0] != '\0' && strlen(nombre) < FS_NOMBRE_LEN;
+}
+
+static uint32_t bloques_necesarios(t_filesystem* fs, uint32_t tamanio) {
+    return div_techo(tamanio, fs->tam_bloque);
+}
+
+// Busca el nombre en el directorio. Si no está, deja en indice_libre la primera entrada libre
+static t_busqueda buscar_entrada(t_filesystem* fs, const char* nombre, uint32_t* indice,
+                                 t_entrada_directorio* entrada, uint32_t* indice_libre) {
+    *indice_libre = SIN_ENTRADA_LIBRE;
+    for (uint32_t i = 0; i < fs->cant_entradas_dir; i++) {
+        t_entrada_directorio actual;
+        if (!directorio_leer(fs, i, &actual)) {
+            return BUSQUEDA_ERROR;
+        }
+        if (actual.estado == FS_ENTRADA_OCUPADA) {
+            if (strncmp(actual.nombre, nombre, FS_NOMBRE_LEN) == 0) {
+                *indice  = i;
+                *entrada = actual;
+                return BUSQUEDA_ENCONTRADA;
+            }
+        } else if (*indice_libre == SIN_ENTRADA_LIBRE) {
+            *indice_libre = i;
+        }
+    }
+    return BUSQUEDA_NO_ENCONTRADA;
+}
+
+// Devuelve (con malloc) los primeros `cantidad` bloques de la cadena, o NULL si está corrupta
+static uint32_t* leer_cadena(t_filesystem* fs, uint32_t bloque_inicial, uint32_t cantidad) {
+    uint32_t* bloques = malloc(sizeof(uint32_t) * (cantidad > 0 ? cantidad : 1));
+    if (bloques == NULL || cantidad == 0) {
+        return bloques;
+    }
+
+    bloques[0] = bloque_inicial;
+    for (uint32_t i = 0; i < cantidad; i++) {
+        // Todo bloque de la cadena tiene que estar en la región de datos
+        if (bloques[i] < fs->bloque_datos || bloques[i] >= fs->cant_bloques) {
+            log_error(fs->logger, "fs: cadena corrupta, bloque %u fuera de la región de datos", bloques[i]);
+            free(bloques);
+            return NULL;
+        }
+        if (i + 1 < cantidad) {
+            uint32_t valor;
+            if (!fat_leer(fs, bloques[i], &valor)) {
+                free(bloques);
+                return NULL;
+            }
+            bloques[i + 1] = valor & FS_MASCARA_BLOQUE;
+        }
+    }
+    return bloques;
+}
+
+// Busca `cantidad` bloques libres en la región de datos. Sólo lee la FAT
+static t_fs_resultado buscar_bloques_libres(t_filesystem* fs, uint32_t cantidad, uint32_t* destino) {
+    uint32_t encontrados = 0;
+    for (uint32_t b = fs->bloque_datos; b < fs->cant_bloques && encontrados < cantidad; b++) {
+        uint32_t valor;
+        if (!fat_leer(fs, b, &valor)) {
+            return FS_ERROR_IO;
+        }
+        if (valor == FS_BLOQUE_LIBRE) {
+            destino[encontrados++] = b;
+        }
+    }
+    return encontrados == cantidad ? FS_OK : FS_ERROR_SIN_ESPACIO;
+}
+
+// Escribe el contenido en los bloques dados, rellenando con ceros el último
+static bool escribir_datos(t_filesystem* fs, const char* nombre, const void* contenido,
+                           uint32_t tamanio, uint32_t* bloques, uint32_t cantidad) {
+    uint8_t* buffer = malloc(fs->tam_bloque);
+    if (buffer == NULL) return false;
+
+    bool ok = true;
+    for (uint32_t i = 0; i < cantidad && ok; i++) {
+        size_t offset   = (size_t) i * fs->tam_bloque;
+        size_t restante = tamanio - offset;
+        size_t a_copiar = restante < fs->tam_bloque ? restante : fs->tam_bloque;
+
+        memset(buffer, 0, fs->tam_bloque);
+        memcpy(buffer, (const uint8_t*) contenido + offset, a_copiar);
+        ok = bloque_escribir(fs, nombre, bloques[i], buffer);
+    }
+    free(buffer);
+    return ok;
+}
+
+// Enlaza los bloques en la FAT en el orden dado, el último queda como fin de cadena
+static bool enlazar_cadena(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
+    for (uint32_t i = 0; i < cantidad; i++) {
+        uint32_t siguiente = (i + 1 < cantidad) ? bloques[i + 1] : FS_BLOQUE_EOF;
+        if (!fat_escribir(fs, bloques[i], siguiente)) return false;
+    }
+    return true;
+}
+
+// Marca los bloques dados como libres en la FAT
+static bool liberar_bloques(t_filesystem* fs, uint32_t* bloques, uint32_t cantidad) {
+    for (uint32_t i = 0; i < cantidad; i++) {
+        if (!fat_escribir(fs, bloques[i], FS_BLOQUE_LIBRE)) return false;
+    }
+    return true;
+}
+
+static t_fs_resultado guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR) return FS_ERROR_IO;
+
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) {
+        if (indice_libre == SIN_ENTRADA_LIBRE) {
+            log_error(fs->logger, "## ERROR - Directorio lleno al intentar guardar: %s", nombre);
+            return FS_ERROR_DIRECTORIO_LLENO;
+        }
+        indice = indice_libre;
+        memset(&entrada, 0, sizeof(entrada));
+    }
+
+    uint32_t n_viejo = (busqueda == BUSQUEDA_ENCONTRADA) ? bloques_necesarios(fs, entrada.tamanio) : 0;
+    uint32_t n_nuevo = bloques_necesarios(fs, tamanio);
+
+    uint32_t* viejos = leer_cadena(fs, entrada.bloque_inicial, n_viejo);
+    if (viejos == NULL) return FS_ERROR_IO;
+
+    uint32_t* nuevos = malloc(sizeof(uint32_t) * (n_nuevo > 0 ? n_nuevo : 1));
+    if (nuevos == NULL) {
+        free(viejos);
+        return FS_ERROR_IO;
+    }
+
+    // Se reutilizan los bloques que el checkpoint ya tenía
+    uint32_t reutilizados = n_viejo < n_nuevo ? n_viejo : n_nuevo;
+    memcpy(nuevos, viejos, sizeof(uint32_t) * reutilizados);
+
+    // Antes de modificar nada se buscan los bloques que faltan: si no hay espacio el volumen queda intacto
+    if (n_nuevo > reutilizados) {
+        t_fs_resultado r = buscar_bloques_libres(fs, n_nuevo - reutilizados, nuevos + reutilizados);
+        if (r != FS_OK) {
+            if (r == FS_ERROR_SIN_ESPACIO) {
+                log_error(fs->logger, "## ERROR - Falta de espacio en FAT al intentar guardar: %s", nombre);
+            }
+            free(viejos);
+            free(nuevos);
+            return r;
+        }
+    }
+
+    bool ok = escribir_datos(fs, nombre, contenido, tamanio, nuevos, n_nuevo)
+           && enlazar_cadena(fs, nuevos, n_nuevo)
+           && liberar_bloques(fs, viejos + reutilizados, n_viejo - reutilizados);
+
+    if (ok) {
+        entrada.estado = FS_ENTRADA_OCUPADA;
+        memset(entrada.nombre, 0, FS_NOMBRE_LEN);
+        memcpy(entrada.nombre, nombre, strlen(nombre));
+        entrada.tamanio        = tamanio;
+        entrada.bloque_inicial = (n_nuevo > 0) ? nuevos[0] : FS_SIN_BLOQUES;
+        ok = directorio_escribir(fs, indice, &entrada);
+    }
+
+    free(viejos);
+    free(nuevos);
+    return ok ? FS_OK : FS_ERROR_IO;
+}
+
+static t_fs_resultado cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                             void** contenido, uint32_t* leidos, uint32_t* tamanio_total) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR)         return FS_ERROR_IO;
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) return FS_ERROR_NO_EXISTE;
+
+    uint32_t a_leer = entrada.tamanio < max_bytes ? entrada.tamanio : max_bytes;
+    uint32_t n = bloques_necesarios(fs, a_leer);
+
+    uint32_t* bloques = leer_cadena(fs, entrada.bloque_inicial, n);
+    if (bloques == NULL) return FS_ERROR_IO;
+
+    uint8_t* resultado = malloc(a_leer > 0 ? a_leer : 1);
+    uint8_t* buffer    = malloc(fs->tam_bloque);
+    bool ok = (resultado != NULL && buffer != NULL);
+
+    for (uint32_t i = 0; i < n && ok; i++) {
+        ok = bloque_leer(fs, nombre, bloques[i], buffer);
+        if (ok) {
+            size_t offset   = (size_t) i * fs->tam_bloque;
+            size_t restante = a_leer - offset;
+            memcpy(resultado + offset, buffer, restante < fs->tam_bloque ? restante : fs->tam_bloque);
+        }
+    }
+
+    free(buffer);
+    free(bloques);
+    if (!ok) {
+        free(resultado);
+        return FS_ERROR_IO;
+    }
+
+    *contenido = resultado;
+    *leidos    = a_leer;
+    if (tamanio_total != NULL) *tamanio_total = entrada.tamanio;
+    return FS_OK;
+}
+
+static t_fs_resultado eliminar(t_filesystem* fs, const char* nombre, uint32_t* tamanio) {
+    uint32_t indice, indice_libre;
+    t_entrada_directorio entrada;
+
+    t_busqueda busqueda = buscar_entrada(fs, nombre, &indice, &entrada, &indice_libre);
+    if (busqueda == BUSQUEDA_ERROR)         return FS_ERROR_IO;
+    if (busqueda == BUSQUEDA_NO_ENCONTRADA) return FS_ERROR_NO_EXISTE;
+
+    uint32_t n = bloques_necesarios(fs, entrada.tamanio);
+    uint32_t* bloques = leer_cadena(fs, entrada.bloque_inicial, n);
+    if (bloques == NULL) return FS_ERROR_IO;
+
+    bool ok = liberar_bloques(fs, bloques, n);
+    free(bloques);
+
+    if (ok) {
+        t_entrada_directorio libre;
+        memset(&libre, 0, sizeof(libre));  // estado = FS_ENTRADA_LIBRE
+        ok = directorio_escribir(fs, indice, &libre);
+    }
+
+    *tamanio = entrada.tamanio;
+    return ok ? FS_OK : FS_ERROR_IO;
+}
+
+// Operaciones públicas
+
+t_fs_resultado fs_guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio) {
+    log_info(fs->logger, "## Solicitud Guardar Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = guardar(fs, nombre, contenido, tamanio);
+    fflush(fs->archivo);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Guardado Checkpoint: %s - Tamaño: %u completada", nombre, tamanio);
+    }
+    return resultado;
+}
+
+t_fs_resultado fs_cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                         void** contenido, uint32_t* leidos, uint32_t* tamanio_total) {
+    log_info(fs->logger, "## Solicitud Cargar Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = cargar(fs, nombre, max_bytes, contenido, leidos, tamanio_total);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Carga Checkpoint: %s - Tamaño: %u completada", nombre, *leidos);
+    } else if (resultado == FS_ERROR_NO_EXISTE) {
+        log_warning(fs->logger, "fs: el checkpoint %s no existe", nombre);
+    }
+    return resultado;
+}
+
+t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre) {
+    log_info(fs->logger, "## Solicitud Eliminacion Checkpoint: %s", nombre);
+    if (!nombre_valido(nombre)) {
+        log_error(fs->logger, "fs: nombre de checkpoint inválido (1 a %d caracteres)", FS_NOMBRE_LEN - 1);
+        return FS_ERROR_NOMBRE_INVALIDO;
+    }
+
+    uint32_t tamanio = 0;
+    pthread_mutex_lock(&mutex_fs);
+    t_fs_resultado resultado = eliminar(fs, nombre, &tamanio);
+    fflush(fs->archivo);
+    pthread_mutex_unlock(&mutex_fs);
+
+    if (resultado == FS_OK) {
+        log_info(fs->logger, "## Eliminacion Checkpoint: %s - Tamaño: %u completada", nombre, tamanio);
+    } else if (resultado == FS_ERROR_NO_EXISTE) {
+        log_warning(fs->logger, "fs: el checkpoint %s no existe", nombre);
+    }
+    return resultado;
+}
+
+t_list* fs_listar_directorio(t_filesystem* fs) {
+    t_list* entradas = list_create();
+
+    pthread_mutex_lock(&mutex_fs);
+    for (uint32_t i = 0; i < fs->cant_entradas_dir; i++) {
+        t_entrada_directorio actual;
+        if (!directorio_leer(fs, i, &actual)) break;
+        if (actual.estado == FS_ENTRADA_OCUPADA) {
+            t_entrada_directorio* copia = malloc(sizeof(t_entrada_directorio));
+            *copia = actual;
+            list_add(entradas, copia);
+        }
+    }
+    pthread_mutex_unlock(&mutex_fs);
+
+    return entradas;
+}
+
+bool fs_leer_superbloque(t_filesystem* fs, t_superbloque* destino) {
+    pthread_mutex_lock(&mutex_fs);
+    esperar_acceso(fs);
+    bool ok = leer_de(fs, offset_de_bloque(fs, fs->bloque_superbloque), destino, sizeof(t_superbloque));
+    pthread_mutex_unlock(&mutex_fs);
+    return ok;
+}
+
+==> storage/src/fs.h <==
+#ifndef FS_H_
+#define FS_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <commons/config.h>
+#include <commons/log.h>
+#include <commons/collections/list.h>
+#include "fs_estructuras.h"
+
+
+// Descriptor en memoria del filesystem montado. Se arma a partir de la config y del contenido del archivo del volumen.
+typedef struct {
+    // --- Parámetros de formato (vienen de la config / superbloque) ---
+    uint32_t tam_bloque;            // bytes por bloque
+    uint32_t cant_bloques;          // cantidad total de bloques del FS
+    uint32_t bloques_directorio;    // cantidad de bloques que ocupa el directorio
+    uint32_t retardo_acceso;        // RETARDO_ACCESO_BLOQUE en milisegundos
+
+    // --- Layout calculado (números de bloque donde empieza cada región) ---
+    uint32_t bloque_superbloque;    // siempre 0
+    uint32_t bloque_fat;            // primer bloque de la FAT (1)
+    uint32_t bloques_fat;           // cantidad de bloques que ocupa la FAT
+    uint32_t bloque_directorio;     // primer bloque del directorio
+    uint32_t bloque_datos;          // primer bloque de datos
+    uint32_t cant_bloques_datos;    // cantidad de bloques de datos disponibles
+    uint32_t cant_entradas_dir;     // cantidad de entradas que entran en el directorio
+
+    // --- Acceso al archivo del volumen ---
+    char*  path_volumen;            // ruta del archivo real en el SO anfitrión
+    FILE*  archivo;                 // handle abierto en modo "r+b"
+    size_t tam_volumen;             // tam_bloque * cant_bloques
+
+    t_log* logger;                  // logger del Storage (no se libera acá)
+} t_filesystem;
+
+// Resultado de las operaciones sobre checkpoints
+typedef enum {
+    FS_OK,
+    FS_ERROR_NO_EXISTE,
+    FS_ERROR_SIN_ESPACIO,
+    FS_ERROR_DIRECTORIO_LLENO,
+    FS_ERROR_NOMBRE_INVALIDO,
+    FS_ERROR_IO
+} t_fs_resultado;
+
+// Para fs_cargar: leer el checkpoint completo
+#define FS_CARGAR_TODO UINT32_MAX
+
+
+// Monta el filesystem
+t_filesystem* fs_iniciar(t_config* config, t_log* logger);
+
+// Desmonta el filesystem
+void fs_destroy(t_filesystem* fs);
+
+// Guarda un checkpoint: si no existe lo crea, si existe reemplaza su contenido
+t_fs_resultado fs_guardar(t_filesystem* fs, const char* nombre, const void* contenido, uint32_t tamanio);
+
+// Lee hasta max_bytes del checkpoint. El contenido se devuelve con malloc
+t_fs_resultado fs_cargar(t_filesystem* fs, const char* nombre, uint32_t max_bytes,
+                         void** contenido, uint32_t* leidos, uint32_t* tamanio_total);
+
+// Elimina el checkpoint y libera sus bloques en la FAT
+t_fs_resultado fs_eliminar(t_filesystem* fs, const char* nombre);
+
+// Lista con copias de las entradas ocupadas del directorio
+t_list* fs_listar_directorio(t_filesystem* fs);
+
+// Lee el superbloque en bloque 0.
+bool fs_leer_superbloque(t_filesystem* fs, t_superbloque* destino);
+
+#endif
+
+==> storage/src/fs_estructuras.h <==
+#ifndef FS_ESTRUCTURAS_H_
+#define FS_ESTRUCTURAS_H_
+
+#include <stdint.h>
+
+
+#define FS_MAGIC          "FAT32_TRAIN"
+#define FS_MAGIC_LEN      11
+#define FS_NOMBRE_LEN     23
+
+#define FS_BLOQUE_LIBRE       0x00000000u
+#define FS_BLOQUE_EOF         0x0FFFFFFFu
+#define FS_BLOQUE_RESERVADO   0x0FFFFFFEu
+#define FS_MASCARA_BLOQUE     0x0FFFFFFFu
+
+// Estados
+#define FS_ENTRADA_LIBRE      0
+#define FS_ENTRADA_OCUPADA    1
+
+typedef struct __attribute__((packed)) {
+    char     firma[FS_MAGIC_LEN];
+    uint32_t tam_bloque;
+    uint32_t cant_bloques;
+    uint32_t bloques_directorio;
+} t_superbloque;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  estado;
+    char     nombre[FS_NOMBRE_LEN];
+    uint32_t tamanio;
+    uint32_t bloque_inicial;
+} t_entrada_directorio;
+
+// Tamaños esperados en disco
+#define FS_SUPERBLOQUE_DATOS_SIZE  23  // 11 + 4 + 4 + 4
+#define FS_ENTRADA_DIR_SIZE        32  // 1 + 23 + 4 + 4
+#define FS_ENTRADA_FAT_SIZE         (sizeof(uint32_t))  // 4
+
+// Si padding no encaja con el establecido tira error
+_Static_assert(sizeof(t_superbloque) == FS_SUPERBLOQUE_DATOS_SIZE,
+               "t_superbloque debe ocupar exactamente 23 bytes");
+_Static_assert(sizeof(t_entrada_directorio) == FS_ENTRADA_DIR_SIZE,
+               "t_entrada_directorio debe ocupar exactamente 32 bytes");
+
+#endif
+
+==> storage/src/main.c <==
+#include "main.h"
+
+t_config* storage_config = NULL;
+t_log*    storage_logger = NULL;
+t_filesystem* storage_fs = NULL;
+
+int main(int argc, char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
+
+    if (argc < 2) {
+        fprintf(stderr, "Uso: %s [Path Config]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    char* path_config = argv[1];
+
+    storage_config = iniciar_config(path_config);
+
+    char* log_level = config_get_string_value(storage_config, "LOG_LEVEL");
+    storage_logger = iniciar_storage_logger(log_level);
+
+    log_debug(storage_logger, "Iniciando módulo Storage con archivo de configuración %s...", path_config);
+    // Montar el filesystem: si el volumen no existe, se crea y se formatea.
+    storage_fs = fs_iniciar(storage_config, storage_logger);
+    if (storage_fs == NULL) {
+        log_error(storage_logger, "No se pudo inicializar el filesystem de Storage");
+        config_destroy(storage_config);
+        log_destroy(storage_logger);
+        return EXIT_FAILURE;
+    }
+
+    int socket_servidor = iniciar_servidor_storage(storage_config, storage_logger);
+    if (socket_servidor <= 0) {
+        log_error(storage_logger, "No se pudo levantar el servidor de Storage");
+        fs_destroy(storage_fs);
+        config_destroy(storage_config);
+        log_destroy(storage_logger);
+        return EXIT_FAILURE;
+    }
+
+    int* p_socket = malloc(sizeof(int));
+    *p_socket = socket_servidor;
+
+    pthread_t hilo_conexiones;
+    if (pthread_create(&hilo_conexiones, NULL, escuchar_conexiones, p_socket) != 0) {
+        log_error(storage_logger, "Error al crear hilo de escucha de conexiones");
+        free(p_socket);
+        close(socket_servidor);
+        fs_destroy(storage_fs);
+        config_destroy(storage_config);
+        log_destroy(storage_logger);
+        return EXIT_FAILURE;
+    }
+
+    // Consola por stdin
+    pthread_t hilo_consola;
+    if (pthread_create(&hilo_consola, NULL, atender_consola, NULL) != 0) {
+        log_error(storage_logger, "Error al crear hilo de la consola");
+    } else {
+        pthread_detach(hilo_consola);
+    }
+
+    pthread_join(hilo_conexiones, NULL);
+
+    log_debug(storage_logger, "Finalizando módulo Storage...");
+    close(socket_servidor);
+    fs_destroy(storage_fs);
+    config_destroy(storage_config);
+    log_destroy(storage_logger);
+
+    return 0;
+}
+
+==> storage/src/main.h <==
+#ifndef MAIN_H_
+#define MAIN_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <signal.h>
+#include <pthread.h>
+#include <string.h>
+#include <readline/readline.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <commons/config.h>
+#include <utils/utils.h>
+#include "storage_utils.h"
+#include "fs.h"
+#include "consola.h"
+
+extern t_config* storage_config;
+extern t_log*    storage_logger;
+extern t_filesystem* storage_fs;
+
+#endif
+
+==> storage/src/storage_utils.c <==
+#include "storage_utils.h"
+#include "main.h"
+
+
+t_log* iniciar_storage_logger(char* log_level) {
+    t_log* logger = log_create("storage.log", "storage", 1, log_level_from_string(log_level));
+    if (logger == NULL) {
+        fprintf(stderr, "Error: no se pudo crear el archivo de log para Storage\n");
+        exit(EXIT_FAILURE);
+    }
+    return logger;
+}
+
+
+int iniciar_servidor_storage(t_config* config, t_log* logger) {
+    char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    int socket_servidor = iniciar_servidor(puerto_escucha, logger, "Servidor del Storage");
+    if (socket_servidor <= 0) {
+        log_error(logger, "No se pudo iniciar el servidor de Storage en el puerto %s", puerto_escucha);
+        return -1;
+    }
+    log_debug(logger, "Servidor de Storage iniciado exitosamente en el puerto %s", puerto_escucha);
+    return socket_servidor;
+}
+
+void* escuchar_conexiones(void* arg) {
+    int socket_servidor = *((int*) arg);
+    free(arg);
+
+    while (1) {
+        int socket_cliente = esperar_cliente(socket_servidor, storage_logger, "Nueva conexión en Storage");
+        if (socket_cliente == -1) {
+            continue;
+        }
+
+        int32_t id = handshake_servidor_id(socket_cliente, -1);
+
+        char* nombre;
+        switch (id) {
+            case PLANIFICADOR:
+                nombre = "PLANIFICADOR";
+                break;
+            case CORE:
+                nombre = "CORE";
+                break;
+            case PLACA:
+                nombre = "PLACA";
+                break;
+            case -1:
+                log_warning(storage_logger, "Error en handshake, cerrando socket cliente");
+                close(socket_cliente);
+                continue;
+            default:
+                nombre = "DESCONOCIDO";
+                break;
+        }
+
+        log_info(storage_logger, "## Módulo: %s", nombre);
+
+        t_cliente_storage* cliente = malloc(sizeof(t_cliente_storage));
+        cliente->socket = socket_cliente;
+        cliente->modulo = (t_modulo) id;
+        snprintf(cliente->nombre, sizeof(cliente->nombre), "%s", nombre);
+
+        pthread_t hilo_cliente;
+        if (pthread_create(&hilo_cliente, NULL, atender_cliente, cliente) != 0) {
+            log_error(storage_logger, "Error al crear hilo para atender al cliente %s", nombre);
+            close(socket_cliente);
+            free(cliente);
+            continue;
+        }
+        pthread_detach(hilo_cliente);
+    }
+    return NULL;
+}
+
+void* atender_cliente(void* arg) {
+    t_cliente_storage* cliente = (t_cliente_storage*) arg;
+    int socket_cliente = cliente->socket;
+
+    while (1) {
+        int cod_op;
+        if (recv(socket_cliente, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            log_info(storage_logger, "Cliente %s desconectado de Storage.", cliente->nombre);
+            close(socket_cliente);
+            free(cliente);
+            return NULL;
+        }
+
+        switch (cod_op) {
+            case MENSAJE: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    if (buffer->stream != NULL && buffer->size > 0) {
+                        char* mensaje = malloc(buffer->size + 1);
+                        memcpy(mensaje, buffer->stream, buffer->size);
+                        mensaje[buffer->size] = '\0';
+                        log_info(storage_logger, "Mensaje recibido de %s: %s", cliente->nombre, mensaje);
+                        free(mensaje);
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            case PAQUETE: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    log_info(storage_logger, "Paquete recibido de %s (tamaño: %d bytes)", cliente->nombre, buffer->size);
+                    int offset = 0;
+                    while (offset + (int)sizeof(int) <= buffer->size) {
+                        int tamanio = 0;
+                        memcpy(&tamanio, buffer->stream + offset, sizeof(int));
+                        offset += sizeof(int);
+                        if (tamanio > 0 && offset + tamanio <= buffer->size) {
+                            char* valor = malloc(tamanio + 1);
+                            memcpy(valor, buffer->stream + offset, tamanio);
+                            valor[tamanio] = '\0';
+                            log_debug(storage_logger, "Dato del paquete de %s: %s", cliente->nombre, valor);
+                            free(valor);
+                            offset += tamanio;
+                        } else {
+                            break;
+                        }
+                    }
+                    eliminar_buffer(buffer);
+                }
+                break;
+            }
+            default:
+                log_warning(storage_logger, "Operación desconocida recibida de %s: %d", cliente->nombre, cod_op);
+                break;
+        }
+    }
+    free(cliente);
+    return NULL;
+}
+
+==> storage/src/storage_utils.h <==
+#ifndef STORAGE_UTILS_H_
+#define STORAGE_UTILS_H_
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <commons/config.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <utils/utils.h>
+
+typedef struct {
+    int      socket;
+    t_modulo modulo;
+    char     nombre[32];
+} t_cliente_storage;
+
+t_log* iniciar_storage_logger(char* log_level);
+
+int   iniciar_servidor_storage(t_config* config, t_log* logger);
+void* escuchar_conexiones(void* arg);
+void* atender_cliente(void* arg);
+
+#endif

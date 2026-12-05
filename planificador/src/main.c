@@ -8,6 +8,8 @@ char* LOG_LEVEL = NULL;
 char* ALGORITMO_PLANIFICACION = NULL;
 int GRADO_MULTIPROGRAMACION = 4;
 double ESTIMACION_INICIAL = 10000.0;
+double HRRN_ALFA = 0.5;
+int RR_QUANTUM = 1500;
 int socket_placa = -1;
 int socket_storage = -1;
 
@@ -61,6 +63,10 @@ int main(int argc, char* argv[]) {
     ESTIMACION_INICIAL = config_has_property(planificador_config, "ESTIMACION_INICIAL")
         ? config_get_double_value(planificador_config, "ESTIMACION_INICIAL")
         : 10000.0;
+
+    HRRN_ALFA = config_has_property(planificador_config, "HRRN_ALFA")
+        ? config_get_double_value(planificador_config, "HRRN_ALFA")
+        : 0.5;
 
     RR_QUANTUM = config_has_property(planificador_config, "RR_QUANTUM")
         ? config_get_int_value(planificador_config, "RR_QUANTUM")
