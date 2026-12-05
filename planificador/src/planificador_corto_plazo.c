@@ -703,6 +703,36 @@ static void finalizar_job_en_placa(uint32_t jid) {
     pthread_mutex_unlock(&mutex_socket_placa);
 }
 
+static void finalizar_job_por_error(t_pcb* pcb, const char* estado_origen, const char* motivo_error) {
+    if (pcb == NULL) return;
+
+    int64_t tiempo_actual = obtener_timestamp_actual_ms();
+    pcb->estado = ESTADO_EXIT;
+    pcb->tiempo_fin = tiempo_actual;
+
+    pthread_mutex_lock(&mutex_cola_exit);
+    queue_push(cola_exit, pcb);
+    pthread_mutex_unlock(&mutex_cola_exit);
+
+    finalizar_job_en_placa(pcb->jid);
+    sem_post(&sem_multiprogramacion);
+
+    int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
+
+    log_info(planificador_logger, "## (%u) Pasa del estado %s al estado EXIT", pcb->jid, estado_origen);
+    log_info(planificador_logger,
+             "## (%u) finalizó su ejecución con motivo de ERROR (%s). Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Memoria Max: %u bytes, Syscalls: %u, Page Faults: %u, Transiciones EXEC: %u",
+             pcb->jid,
+             motivo_error != NULL ? motivo_error : "ERROR",
+             (long)tiempo_total,
+             (long)pcb->tiempo_espera_ready_total,
+             (long)pcb->tiempo_espera_new_total,
+             pcb->max_memoria_dinamica,
+             pcb->cant_syscalls,
+             pcb->cant_page_faults,
+             pcb->transiciones_ready_exec);
+}
+
 void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, void* buffer_stream) {
     int64_t tiempo_actual = obtener_timestamp_actual_ms();
 
@@ -899,7 +929,7 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
                     sem_post(&sem_jobs_en_ready);
                 } else {
                     log_error(planificador_logger, "## (%u) Error al guardar checkpoint en Storage", pcb->jid);
-                
+                    finalizar_job_por_error(pcb, "BLOCK", "ERROR_SAVE_CHECKPOINT");
                 }
                 break;
             }
@@ -977,7 +1007,7 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
                     sem_post(&sem_jobs_en_ready);
                 } else {
                     log_error(planificador_logger, "## (%u) Error al cargar checkpoint inexistente desde Storage", pcb->jid);
-                    // La finalización formal por error se completa en SSO-43
+                    finalizar_job_por_error(pcb, "BLOCK", "ERROR_LOAD_CHECKPOINT");
                 }
                 break;
             }
@@ -1066,6 +1096,17 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             planificador_liberar_core(core);
             break;
         }
+
+        default: {
+            pthread_mutex_lock(&mutex_cola_exec);
+            list_remove_element(cola_exec->elements, pcb);
+            pthread_mutex_unlock(&mutex_cola_exec);
+
+            finalizar_job_por_error(pcb, "EXEC", "ERROR_EJECUCION");
+            planificador_liberar_core(core);
+            break;
+        }
+        
     }
 }
 
@@ -1495,25 +1536,28 @@ void* rutina_atencion_core(void* arg) {
                 : (tipo == SYSCALL_TIPO_LABEL
                     ? ejecutar_label(pcb->jid, rangos, cant_rangos, tamanio)
                     : ejecutar_report(pcb->jid, rangos, cant_rangos, tamanio));
-            finalizar_turno_servicio(servicio);
-            if (!operacion_ok) {
-                log_error(planificador_logger, "Falló syscall %s del Job %u", nombre_syscall, pcb->jid);
-            }
-            deslockear_paginas_en_placa(pcb->jid);
-            log_info(planificador_logger, "## (%u) finalizó %s y pasa a READY",
-                     pcb->jid, nombre_servicio);
 
+            finalizar_turno_servicio(servicio);
+            deslockear_paginas_en_placa(pcb->jid);
+            
             pthread_mutex_lock(&mutex_cola_blocked);
             list_remove_element(cola_blocked->elements, pcb);
             pthread_mutex_unlock(&mutex_cola_blocked);
-            pcb->estado = ESTADO_READY;
-            pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
-            pthread_mutex_lock(&mutex_cola_ready);
-            queue_push(cola_ready, pcb);
-            pthread_mutex_unlock(&mutex_cola_ready);
-            log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
-            sem_post(&sem_jobs_en_ready);
 
+            if (!operacion_ok) {
+                log_error(planificador_logger, "Falló syscall %s del Job %u", nombre_syscall, pcb->jid);
+                finalizar_job_por_error(pcb, "BLOCK", nombre_syscall);
+            } else {
+                log_info(planificador_logger, "## (%u) finalizó %s y pasa a READY",
+                         pcb->jid, nombre_servicio);
+                pcb->estado = ESTADO_READY;
+                pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+                pthread_mutex_lock(&mutex_cola_ready);
+                queue_push(cola_ready, pcb);
+                pthread_mutex_unlock(&mutex_cola_ready);
+                log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+                sem_post(&sem_jobs_en_ready);
+            }
             free(nombre);
             free(rangos);
             return NULL;
