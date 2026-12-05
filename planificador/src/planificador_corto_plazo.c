@@ -20,7 +20,6 @@ sem_t           sem_cores_disponibles;
 static volatile bool corto_plazo_activo = false;
 static int           proximo_core_id = 1;
 static pthread_mutex_t mutex_core_id = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t mutex_socket_placa = PTHREAD_MUTEX_INITIALIZER;
 static inline int64_t obtener_timestamp_actual_ms(void);
 
 typedef struct {
@@ -682,6 +681,18 @@ static void deslockear_paginas_job(uint32_t jid) {
     log_info(planificador_logger, "## (%u) - Deslockeo de páginas", jid);
 }
 
+static void finalizar_job_en_placa(uint32_t jid) {
+    if (socket_placa <= 0) return;
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
+    agregar_a_paquete(paquete, &jid, sizeof(uint32_t));
+    enviar_paquete(paquete, socket_placa);
+    eliminar_paquete(paquete);
+    pthread_mutex_unlock(&mutex_socket_placa);
+}
+
 void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, void* buffer_stream) {
     int64_t tiempo_actual = obtener_timestamp_actual_ms();
 
@@ -702,15 +713,7 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             queue_push(cola_exit, pcb);
             pthread_mutex_unlock(&mutex_cola_exit);
 
-            if (socket_placa > 0) {
-                pthread_mutex_lock(&mutex_socket_placa);
-                t_paquete* paquete = crear_paquete();
-                paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
-                agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
-                enviar_paquete(paquete, socket_placa);
-                eliminar_paquete(paquete);
-                pthread_mutex_unlock(&mutex_socket_placa);
-            }
+            finalizar_job_en_placa(pcb->jid);
 
             sem_post(&sem_multiprogramacion);
 
@@ -1013,6 +1016,41 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
 
                 log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
                 sem_post(&sem_jobs_en_ready);
+                break;
+            }
+
+            if (tipo_syscall == SYSCALL_EXIT) {
+                log_info(planificador_logger, "## (%u) - Solicitó syscall: EXIT", pcb->jid);
+
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pcb->estado = ESTADO_EXIT;
+                pcb->tiempo_fin = tiempo_actual;
+
+                pthread_mutex_lock(&mutex_cola_exit);
+                queue_push(cola_exit, pcb);
+                pthread_mutex_unlock(&mutex_cola_exit);
+
+                finalizar_job_en_placa(pcb->jid);
+                sem_post(&sem_multiprogramacion);
+
+                int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
+                log_info(planificador_logger,
+                         "## (%u) finalizó su ejecución con motivo de SUCCESS. Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Memoria Max: %u bytes, Syscalls: %u, Page Faults: %u, Transiciones EXEC: %u",
+                         pcb->jid,
+                         (long)tiempo_total,
+                         (long)pcb->tiempo_espera_ready_total,
+                         (long)pcb->tiempo_espera_new_total,
+                         pcb->max_memoria_dinamica,
+                         pcb->cant_syscalls,
+                         pcb->cant_page_faults,
+                         pcb->transiciones_ready_exec);
+
+                planificador_liberar_core(core);
                 break;
             }
 
@@ -1485,11 +1523,6 @@ void* rutina_atencion_core(void* arg) {
                 log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
                 break;
             }
-            /* if (buffer->size < (int)(sizeof(t_contexto_ejecucion) + sizeof(uint32_t))) {
-                log_error(planificador_logger, "Buffer de desalojo incompleto para Job %u", pcb->jid);
-                eliminar_buffer(buffer);
-                break;
-            }*/
 
             t_motivo_desalojo motivo = MOTIVO_EXIT;
             t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
@@ -1511,11 +1544,7 @@ void* rutina_atencion_core(void* arg) {
 
             } else {
                 log_error(planificador_logger, "No se pudo actualizar el contexto del Job %u", pcb->jid);
-                break;
-            }
-
-            if (!parametro_valido) {
-                log_error(planificador_logger, "Page Fault de Job %u sin número de página válido", pcb->jid);
+                free(payload_extra);
                 break;
             }
 
@@ -1523,102 +1552,9 @@ void* rutina_atencion_core(void* arg) {
             int64_t rafaga = tiempo_actual_ms - pcb->tiempo_inicio_ejecucion;
             pcb->rafaga_anterior = rafaga;
             actualizar_estimacion_hrrn(pcb, (double)rafaga);
-
-            // 4. Procesamiento de Fin de Job (Motivo EXIT):
-            if (motivo == MOTIVO_EXIT) {
-                // a. Remover el PCB de cola_exec e insertarlo en cola_exit con exclusión mutua
-                pthread_mutex_lock(&mutex_cola_exec);
-                list_remove_element(cola_exec->elements, pcb);
-                pthread_mutex_unlock(&mutex_cola_exec);
-
-                pthread_mutex_lock(&mutex_cola_exit);
-                queue_push(cola_exit, pcb);
-                pthread_mutex_unlock(&mutex_cola_exit);
-
-                // b. Cambiar estado: pcb->estado = ESTADO_EXIT
-                pcb->estado = ESTADO_EXIT;
-
-                // c. Liberar el cupo de multiprogramación
-                sem_post(&sem_multiprogramacion);
-
-                // d. Registrar tiempo de fin
-                pcb->tiempo_fin = tiempo_actual_ms;
-
-                // e. Calcular tiempo total de ejecución
-                int64_t tiempo_total = pcb->tiempo_fin - pcb->tiempo_creacion;
-
-                // f. Emitir log obligatorio de cambio de estado
-                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->jid);
-
-                // g. Emitir log obligatorio de fin de Job con estadísticas
-                log_info(planificador_logger,
-                         "## (%u) finalizó su ejecución con motivo de SUCCESS. Estadísticas: Tiempo Total: %ld ms, Espera READY: %ld ms, Espera NEW: %ld ms, Transiciones EXEC: %u",
-                         pcb->jid,
-                         (long) tiempo_total,
-                         (long) pcb->tiempo_espera_ready_total,
-                         (long) pcb->tiempo_espera_new_total,
-                         pcb->transiciones_ready_exec);
-
-                // h. Liberar el Core asignado
-                planificador_liberar_core(core);
-		            } else if (motivo == MOTIVO_QUANTUM) {
-                // Desalojo por fin de quantum (Round Robin): el Job vuelve a READY
-                pthread_mutex_lock(&mutex_cola_exec);
-                list_remove_element(cola_exec->elements, pcb);
-                pthread_mutex_unlock(&mutex_cola_exec);
-
-                log_info(planificador_logger, "## (%u) - Desalojado por fin de quantum", pcb->jid);
-
-                pcb->estado = ESTADO_READY;
-                pcb->tiempo_llegada_ready = tiempo_actual_ms;
-
-                pthread_mutex_lock(&mutex_cola_ready);
-                queue_push(cola_ready, pcb);
-                pthread_mutex_unlock(&mutex_cola_ready);
-
-                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
-
-                sem_post(&sem_jobs_en_ready);
-
-                planificador_liberar_core(core);
-            } else if (motivo == MOTIVO_PAGE_FAULT) {
-                pthread_mutex_lock(&mutex_cola_exec);
-                list_remove_element(cola_exec->elements, pcb);
-                pthread_mutex_unlock(&mutex_cola_exec);
-
-                pthread_mutex_lock(&mutex_cola_blocked);
-                pcb->estado = ESTADO_BLOCKED;
-                queue_push(cola_blocked, pcb);
-                pthread_mutex_unlock(&mutex_cola_blocked);
-                pcb->cant_page_faults++;
-
-                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCKED", pcb->jid);
-                log_info(planificador_logger, "## (%u) Page Fault - Página: %u", pcb->jid, parametro);
-                planificador_liberar_core(core);
-
-                if (cargar_pagina_en_placa(pcb->jid, parametro)) {
-                    pthread_mutex_lock(&mutex_cola_blocked);
-                    list_remove_element(cola_blocked->elements, pcb);
-                    pthread_mutex_unlock(&mutex_cola_blocked);
-
-                    pcb->estado = ESTADO_READY;
-                    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
-                    pthread_mutex_lock(&mutex_cola_ready);
-                    queue_push(cola_ready, pcb);
-                    pthread_mutex_unlock(&mutex_cola_ready);
-
-                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
-                    sem_post(&sem_jobs_en_ready);
-                } else {
-                    log_error(planificador_logger,
-                              "Job %u permanece en BLOCKED porque falló la carga de página %u",
-                              pcb->jid, parametro);
-                }
-            } else {
-                log_error(planificador_logger, "Motivo de desalojo no implementado para Job %u: %d",
-                          pcb->jid, motivo);
-                planificador_liberar_core(core);
-            }
+            
+            procesar_desalojo_job(pcb, core, motivo, payload_extra);
+            free(payload_extra);
             break;
         } else {
             log_warning(planificador_logger, "Operación inesperada del Core %d: %d", core->id, cod_op);
