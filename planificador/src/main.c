@@ -11,6 +11,7 @@ double ESTIMACION_INICIAL = 10000.0;
 double HRRN_ALFA = 0.5;
 int RR_QUANTUM = 1500;
 int socket_placa = -1;
+pthread_mutex_t mutex_socket_placa = PTHREAD_MUTEX_INITIALIZER;
 int socket_storage = -1;
 
 static volatile sig_atomic_t server_activo = 1;

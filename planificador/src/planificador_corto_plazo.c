@@ -614,11 +614,13 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             pthread_mutex_unlock(&mutex_cola_exit);
 
             if (socket_placa > 0) {
+                pthread_mutex_lock(&mutex_socket_placa);
                 t_paquete* paquete = crear_paquete();
                 paquete->codigo_operacion = PLACA_FINALIZAR_JOB;
                 agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
                 enviar_paquete(paquete, socket_placa);
                 eliminar_paquete(paquete);
+                pthread_mutex_unlock(&mutex_socket_placa);
             }
 
             sem_post(&sem_multiprogramacion);
@@ -678,6 +680,9 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             pthread_mutex_unlock(&mutex_cola_blocked);
 
             log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+            
+            // Liberamos el Core inmediatamente para que pueda ejecutar otro Job en READY
+            planificador_liberar_core(core);
 
             uint32_t nro_pagina = 0;
             if (buffer_stream != NULL) {
@@ -686,6 +691,7 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
 
 
             if (socket_placa > 0) {
+                pthread_mutex_lock(&mutex_socket_placa);
                 t_paquete* paquete = crear_paquete();
                 paquete->codigo_operacion = PLACA_CARGA_PAGINA;
                 agregar_a_paquete(paquete, &(pcb->jid), sizeof(uint32_t));
@@ -695,6 +701,7 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
 
                 int respuesta_placa = 0;
                 recv(socket_placa, &respuesta_placa, sizeof(int), MSG_WAITALL);
+                pthread_mutex_unlock(&mutex_socket_placa);
             }
 
             pthread_mutex_lock(&mutex_cola_blocked);
@@ -711,7 +718,6 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
 
             sem_post(&sem_jobs_en_ready);
-            planificador_liberar_core(core);
             break;
         }
 
@@ -1002,18 +1008,17 @@ void* rutina_atencion_core(void* arg) {
         if (recv(core->socket, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
             log_warning(planificador_logger, "Core desconectado durante la ejecución del Job %u", pcb->jid);
 
-            if (timer_activo) {
+            /*if (timer_activo) {
                 pthread_cancel(hilo_timer);
                 pthread_join(hilo_timer, NULL);
                 timer_activo = false;
-            }
+            }*/
 
             // Devolver Job a READY ante desconexión inesperada del Core
             pthread_mutex_lock(&mutex_cola_exec);
             list_remove_element(cola_exec->elements, pcb);
             pthread_mutex_unlock(&mutex_cola_exec);
 
-            deslockear_paginas_en_placa(pcb->jid);
             pcb->estado = ESTADO_READY;
             pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
 
@@ -1186,21 +1191,30 @@ void* rutina_atencion_core(void* arg) {
                 log_error(planificador_logger, "Error al recibir buffer de DESALOJO_JOB del Job %u", pcb->jid);
                 break;
             }
-            if (buffer->size < (int)(sizeof(t_contexto_ejecucion) + sizeof(uint32_t))) {
+            /* if (buffer->size < (int)(sizeof(t_contexto_ejecucion) + sizeof(uint32_t))) {
                 log_error(planificador_logger, "Buffer de desalojo incompleto para Job %u", pcb->jid);
                 eliminar_buffer(buffer);
                 break;
-            }
+            }*/
+
             t_motivo_desalojo motivo = MOTIVO_EXIT;
             t_contexto_ejecucion* ctx_actualizado = deserializar_desalojo(buffer->stream, &motivo);
-            uint32_t parametro = 0;
-            bool parametro_valido = motivo != MOTIVO_PAGE_FAULT ||
-                deserializar_desalojo_parametro(buffer->stream, (uint32_t)buffer->size, &parametro);
+            
+            size_t header_desalojo_size = sizeof(t_contexto_ejecucion) + sizeof(uint32_t);
+            void* payload_extra = NULL;
+            if ((size_t)buffer->size > header_desalojo_size) {
+                size_t extra_size = (size_t)buffer->size - header_desalojo_size;
+                payload_extra = malloc(extra_size);
+                if (payload_extra != NULL) {
+                    memcpy(payload_extra, (char*)buffer->stream + header_desalojo_size, extra_size);
+                }
+            }
             eliminar_buffer(buffer);
 
             if (ctx_actualizado != NULL) {
                 pcb_actualizar_contexto(pcb, ctx_actualizado);
                 contexto_destroy(ctx_actualizado);
+                
             } else {
                 log_error(planificador_logger, "No se pudo actualizar el contexto del Job %u", pcb->jid);
                 break;

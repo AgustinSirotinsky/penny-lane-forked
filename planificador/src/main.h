@@ -28,6 +28,7 @@ extern double HRRN_ALFA;
 
 // Sockets a otros módulos (se usan en checkpoints siguientes)
 extern int socket_placa;
+extern pthread_mutex_t mutex_socket_placa;
 extern int socket_storage;
 
 //Quantum (duh)
