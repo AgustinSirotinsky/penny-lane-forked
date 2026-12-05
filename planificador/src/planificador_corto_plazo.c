@@ -241,10 +241,23 @@ static bool procesar_syscall_no_bloqueante(t_pcb* pcb, t_core* core) {
             log_info(planificador_logger, "## (%u) - Solicitó syscall: INIT_JOB", pcb->jid);
             uint32_t nuevo_jid = planificador_crear_job(path_script);
             ok = nuevo_jid != UINT32_MAX;
+            
         } else {
             log_info(planificador_logger, "## (%u) - Solicitó syscall: %s", pcb->jid,
                      tipo == SYSCALL_TIPO_ALLOC ? "ALLOC" : "FREE");
             ok = ejecutar_syscall_memoria_placa(tipo, jid, valor, &resultado);
+            if (ok) {
+                if (tipo == SYSCALL_TIPO_ALLOC) {
+                    pcb->memoria_dinamica_actual += valor;
+                    if (pcb->memoria_dinamica_actual > pcb->max_memoria_dinamica) {
+                        pcb->max_memoria_dinamica = pcb->memoria_dinamica_actual;
+                    }
+                } else if (tipo == SYSCALL_TIPO_FREE) {
+                    pcb->memoria_dinamica_actual = (pcb->memoria_dinamica_actual >= valor)
+                        ? (pcb->memoria_dinamica_actual - valor)
+                        : 0;
+                }
+            }
         }
     } else {
         log_error(planificador_logger, "Solicitud de syscall no bloqueante inválida desde Core %d", core->id);
