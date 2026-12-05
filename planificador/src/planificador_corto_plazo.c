@@ -810,9 +810,6 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             break;
         }
 
-
-
-
         case MOTIVO_SYSCALL: {
             t_tipo_syscall tipo_syscall = SYSCALL_EXIT;
             size_t offset = 0;
@@ -861,7 +858,6 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
                     rangos = malloc(sizeof(t_rango_direccion_fisica) * cant_rangos);
                     memcpy(rangos, (char*)buffer_stream + offset, sizeof(t_rango_direccion_fisica) * cant_rangos);
                 }
-
             
                 void* datos_checkpoint = leer_memoria_placa_por_rangos(pcb->jid, tamanio, rangos, cant_rangos);
 
@@ -971,6 +967,52 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
                     log_error(planificador_logger, "## (%u) Error al cargar checkpoint inexistente desde Storage", pcb->jid);
                     // La finalización formal por error se completa en SSO-43
                 }
+                break;
+            }
+
+            if (tipo_syscall == SYSCALL_DELETE_CHECKPOINT) {
+                log_info(planificador_logger, "## (%u) - Solicitó syscall: DELETE_CHECKPOINT", pcb->jid);
+
+                // Pasar Job de EXEC a BLOCK y liberar el Core inmediatamente
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pcb->estado = ESTADO_BLOCKED;
+                pthread_mutex_lock(&mutex_cola_blocked);
+                queue_push(cola_blocked, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+                planificador_liberar_core(core);
+
+                uint32_t len_nombre = 0;
+                memcpy(&len_nombre, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                char* nombre_chk = malloc(len_nombre + 1);
+                memcpy(nombre_chk, (char*)buffer_stream + offset, len_nombre);
+                nombre_chk[len_nombre] = '\0';
+
+                bool eliminado_ok = solicitar_operacion_storage(STORAGE_ELIMINAR_CHECKPOINT, nombre_chk, 0, NULL);
+                if (!eliminado_ok) {
+                    log_warning(planificador_logger, "## (%u) El checkpoint '%s' no existía o no pudo eliminarse en Storage (el Job continúa)", pcb->jid, nombre_chk);
+                }
+                free(nombre_chk);
+
+                pthread_mutex_lock(&mutex_cola_blocked);
+                list_remove_element(cola_blocked->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                pcb->estado = ESTADO_READY;
+                pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+                pthread_mutex_lock(&mutex_cola_ready);
+                queue_push(cola_ready, pcb);
+                pthread_mutex_unlock(&mutex_cola_ready);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+                sem_post(&sem_jobs_en_ready);
                 break;
             }
 
