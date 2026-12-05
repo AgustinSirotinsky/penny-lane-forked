@@ -558,6 +558,8 @@ static void* hilo_timer_quantum(void* arg) {
 static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint32_t tamanio, void** buffer_datos) {
     if (socket_storage <= 0) return false;
 
+    pthread_mutex_lock(&mutex_socket_storage);
+
     t_paquete* paquete = crear_paquete();
     paquete->codigo_operacion = op;
     uint32_t len_nombre = strlen(nombre_chk) + 1;
@@ -575,10 +577,14 @@ static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint
 
     int cod_res = 0;
     if (recv(socket_storage, &cod_res, sizeof(int), MSG_WAITALL) <= 0) {
+        pthread_mutex_unlock(&mutex_socket_storage);
         return false;
     }
 
-    if (cod_res == ERROR) return false;
+    if (cod_res == ERROR) {
+        pthread_mutex_unlock(&mutex_socket_storage);
+        return false;
+    }
 
     if (op == STORAGE_CARGAR_CHECKPOINT && buffer_datos != NULL) {
         t_buffer* buf = recibir_buffer(socket_storage);
@@ -589,9 +595,92 @@ static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint
         }
     }
 
+    pthread_mutex_unlock(&mutex_socket_storage);
     return true;
 }
 
+static void* leer_memoria_placa_por_rangos(uint32_t jid, uint32_t tamanio_total, const t_rango_direccion_fisica* rangos, uint32_t cant_rangos) {
+    void* buffer_completo = calloc(1, tamanio_total > 0 ? tamanio_total : 1);
+    if (buffer_completo == NULL) return NULL;
+
+    if (socket_placa <= 0 || rangos == NULL || cant_rangos == 0) {
+        return buffer_completo;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        t_paquete* paquete = crear_paquete();
+        paquete->codigo_operacion = PLACA_LEER_MEMORIA;
+        agregar_a_paquete(paquete, &jid, sizeof(uint32_t));
+        agregar_a_paquete(paquete, (void*)&(rangos[i].direccion_fisica), sizeof(uint32_t));
+        agregar_a_paquete(paquete, (void*)&(rangos[i].tamanio), sizeof(uint32_t));
+        enviar_paquete(paquete, socket_placa);
+        eliminar_paquete(paquete);
+
+        log_info(planificador_logger, "## (%u) - Lectura - Dirección Física: %u Tamaño: %u",
+                 jid, rangos[i].direccion_fisica, rangos[i].tamanio);
+
+        t_buffer* buf = recibir_buffer(socket_placa);
+        if (buf != NULL && buf->stream != NULL && buf->size >= (int)rangos[i].tamanio) {
+            memcpy((char*)buffer_completo + offset, buf->stream, rangos[i].tamanio);
+            eliminar_buffer(buf);
+        } else if (buf != NULL) {
+            eliminar_buffer(buf);
+        }
+        offset += rangos[i].tamanio;
+    }
+    pthread_mutex_unlock(&mutex_socket_placa);
+
+    return buffer_completo;
+}
+
+static void escribir_memoria_placa_por_rangos(uint32_t jid, const void* datos, uint32_t tamanio_total, const t_rango_direccion_fisica* rangos, uint32_t cant_rangos) {
+    if (socket_placa <= 0 || datos == NULL || rangos == NULL || cant_rangos == 0) {
+        return;
+    }
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < cant_rangos; i++) {
+        uint32_t bytes_a_escribir = rangos[i].tamanio;
+        if (offset + bytes_a_escribir > tamanio_total) {
+            bytes_a_escribir = (tamanio_total > offset) ? (tamanio_total - offset) : 0;
+        }
+        if (bytes_a_escribir == 0) {
+            break;
+        }
+
+        t_paquete* paquete = crear_paquete();
+        paquete->codigo_operacion = PLACA_ESCRIBIR_MEMORIA;
+        agregar_a_paquete(paquete, &jid, sizeof(uint32_t));
+        agregar_a_paquete(paquete, (void*)&(rangos[i].direccion_fisica), sizeof(uint32_t));
+        agregar_a_paquete(paquete, &bytes_a_escribir, sizeof(uint32_t));
+        agregar_a_paquete(paquete, (char*)datos + offset, bytes_a_escribir);
+        enviar_paquete(paquete, socket_placa);
+        eliminar_paquete(paquete);
+
+        log_info(planificador_logger, "## (%u) - Escritura - Dirección Física: %u Tamaño: %u",
+                 jid, rangos[i].direccion_fisica, bytes_a_escribir);
+
+        offset += bytes_a_escribir;
+    }
+    pthread_mutex_unlock(&mutex_socket_placa);
+}
+
+static void deslockear_paginas_job(uint32_t jid) {
+    if (socket_placa <= 0) return;
+
+    pthread_mutex_lock(&mutex_socket_placa);
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = PLACA_DESLOCKEO_PAGINAS;
+    agregar_a_paquete(paquete, &jid, sizeof(uint32_t));
+    enviar_paquete(paquete, socket_placa);
+    eliminar_paquete(paquete);
+    pthread_mutex_unlock(&mutex_socket_placa);
+
+    log_info(planificador_logger, "## (%u) - Deslockeo de páginas", jid);
+}
 
 void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, void* buffer_stream) {
     int64_t tiempo_actual = obtener_timestamp_actual_ms();
@@ -721,7 +810,170 @@ void procesar_desalojo_job(t_pcb* pcb, t_core* core, t_motivo_desalojo motivo, v
             break;
         }
 
+
+
+
         case MOTIVO_SYSCALL: {
+            t_tipo_syscall tipo_syscall = SYSCALL_EXIT;
+            size_t offset = 0;
+
+            if (buffer_stream != NULL) {
+                memcpy(&tipo_syscall, (char*)buffer_stream + offset, sizeof(t_tipo_syscall));
+                offset += sizeof(t_tipo_syscall);
+            }
+
+            if (tipo_syscall == SYSCALL_SAVE_CHECKPOINT) {
+                log_info(planificador_logger, "## (%u) - Solicitó syscall: SAVE_CHECKPOINT", pcb->jid);
+
+                // Pasar Job de EXEC a BLOCK y liberar el Core inmediatamente
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pcb->estado = ESTADO_BLOCKED;
+                pthread_mutex_lock(&mutex_cola_blocked);
+                queue_push(cola_blocked, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+                planificador_liberar_core(core);
+
+                // Deserializar parámetros: [len_nombre][nombre][tamanio][cant_rangos][rangos...]
+                uint32_t len_nombre = 0;
+                memcpy(&len_nombre, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                char* nombre_chk = malloc(len_nombre + 1);
+                memcpy(nombre_chk, (char*)buffer_stream + offset, len_nombre);
+                nombre_chk[len_nombre] = '\0';
+                offset += len_nombre;
+
+                uint32_t tamanio = 0;
+                memcpy(&tamanio, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                uint32_t cant_rangos = 0;
+                memcpy(&cant_rangos, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                t_rango_direccion_fisica* rangos = NULL;
+                if (cant_rangos > 0) {
+                    rangos = malloc(sizeof(t_rango_direccion_fisica) * cant_rangos);
+                    memcpy(rangos, (char*)buffer_stream + offset, sizeof(t_rango_direccion_fisica) * cant_rangos);
+                }
+
+            
+                void* datos_checkpoint = leer_memoria_placa_por_rangos(pcb->jid, tamanio, rangos, cant_rangos);
+
+                // enviar contenido al Storage para persistirlo
+                bool guardado_ok = solicitar_operacion_storage(STORAGE_GUARDAR_CHECKPOINT, nombre_chk, tamanio, &datos_checkpoint);
+
+                free(datos_checkpoint);
+                free(rangos);
+                free(nombre_chk);
+
+                deslockear_paginas_job(pcb->jid);
+
+                // desbloquear y pasar el Job a READY
+                pthread_mutex_lock(&mutex_cola_blocked);
+                list_remove_element(cola_blocked->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                if (guardado_ok) {
+                    pcb->estado = ESTADO_READY;
+                    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+                    pthread_mutex_lock(&mutex_cola_ready);
+                    queue_push(cola_ready, pcb);
+                    pthread_mutex_unlock(&mutex_cola_ready);
+
+                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+                    sem_post(&sem_jobs_en_ready);
+                } else {
+                    log_error(planificador_logger, "## (%u) Error al guardar checkpoint en Storage", pcb->jid);
+                
+                }
+                break;
+            }
+
+            if (tipo_syscall == SYSCALL_LOAD_CHECKPOINT) {
+                log_info(planificador_logger, "## (%u) - Solicitó syscall: LOAD_CHECKPOINT", pcb->jid);
+
+                // Pasar Job de EXEC a BLOCK y liberar el Core inmediatamente
+                pthread_mutex_lock(&mutex_cola_exec);
+                list_remove_element(cola_exec->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_exec);
+
+                pcb->estado = ESTADO_BLOCKED;
+                pthread_mutex_lock(&mutex_cola_blocked);
+                queue_push(cola_blocked, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
+                planificador_liberar_core(core);
+
+                // Deserializar parámetros: [len_nombre][nombre][tamanio][cant_rangos][rangos...]
+                uint32_t len_nombre = 0;
+                memcpy(&len_nombre, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                char* nombre_chk = malloc(len_nombre + 1);
+                memcpy(nombre_chk, (char*)buffer_stream + offset, len_nombre);
+                nombre_chk[len_nombre] = '\0';
+                offset += len_nombre;
+
+                uint32_t tamanio = 0;
+                memcpy(&tamanio, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                uint32_t cant_rangos = 0;
+                memcpy(&cant_rangos, (char*)buffer_stream + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+
+                t_rango_direccion_fisica* rangos = NULL;
+                if (cant_rangos > 0) {
+                    rangos = malloc(sizeof(t_rango_direccion_fisica) * cant_rangos);
+                    memcpy(rangos, (char*)buffer_stream + offset, sizeof(t_rango_direccion_fisica) * cant_rangos);
+                }
+
+                // 1. Solicitar contenido del Checkpoint al Storage
+                void* datos_checkpoint = NULL;
+                bool carga_ok = solicitar_operacion_storage(STORAGE_CARGAR_CHECKPOINT, nombre_chk, tamanio, &datos_checkpoint);
+
+                // 2. Si existe, escribir los bytes en la memoria del Job en la Placa
+                if (carga_ok && datos_checkpoint != NULL) {
+                    escribir_memoria_placa_por_rangos(pcb->jid, datos_checkpoint, tamanio, rangos, cant_rangos);
+                }
+
+                free(datos_checkpoint);
+                free(rangos);
+                free(nombre_chk);
+
+                // 3. Deslockear páginas en la Placa antes de cambiar de estado
+                deslockear_paginas_job(pcb->jid);
+
+                // 4. Remover de BLOCK y pasar a READY (o manejar error en SSO-43)
+                pthread_mutex_lock(&mutex_cola_blocked);
+                list_remove_element(cola_blocked->elements, pcb);
+                pthread_mutex_unlock(&mutex_cola_blocked);
+
+                if (carga_ok) {
+                    pcb->estado = ESTADO_READY;
+                    pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
+
+                    pthread_mutex_lock(&mutex_cola_ready);
+                    queue_push(cola_ready, pcb);
+                    pthread_mutex_unlock(&mutex_cola_ready);
+
+                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
+                    sem_post(&sem_jobs_en_ready);
+                } else {
+                    log_error(planificador_logger, "## (%u) Error al cargar checkpoint inexistente desde Storage", pcb->jid);
+                    // La finalización formal por error se completa en SSO-43
+                }
+                break;
+            }
+
             planificador_liberar_core(core);
             break;
         }
@@ -1214,7 +1466,7 @@ void* rutina_atencion_core(void* arg) {
             if (ctx_actualizado != NULL) {
                 pcb_actualizar_contexto(pcb, ctx_actualizado);
                 contexto_destroy(ctx_actualizado);
-                
+
             } else {
                 log_error(planificador_logger, "No se pudo actualizar el contexto del Job %u", pcb->jid);
                 break;

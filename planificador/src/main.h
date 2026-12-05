@@ -30,6 +30,7 @@ extern double HRRN_ALFA;
 extern int socket_placa;
 extern pthread_mutex_t mutex_socket_placa;
 extern int socket_storage;
+extern pthread_mutex_t mutex_socket_storage;
 
 //Quantum (duh)
 extern int RR_QUANTUM;
