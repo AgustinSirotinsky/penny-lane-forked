@@ -112,6 +112,20 @@ typedef struct {
     void* stream;
 } t_buffer;
 
+// Identificador de Syscall enviada dentro de MOTIVO_SYSCALL
+typedef enum {
+    SYSCALL_INIT_JOB,
+    SYSCALL_EXIT,
+    SYSCALL_ALLOC,
+    SYSCALL_FREE,
+    SYSCALL_LOAD_BATCH,
+    SYSCALL_LABEL,
+    SYSCALL_REPORT,
+    SYSCALL_SAVE_CHECKPOINT,
+    SYSCALL_LOAD_CHECKPOINT,
+    SYSCALL_DELETE_CHECKPOINT
+} t_tipo_syscall;
+
 typedef struct {
     op_code codigo_operacion;
     t_buffer* buffer;
