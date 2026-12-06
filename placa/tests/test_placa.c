@@ -723,6 +723,67 @@ static void test_memoria_lectura_y_escritura_fisica(void) {
     unlink(path_off);
 }
 
+static int contar_ocurrencias(const char* texto, const char* patron) {
+    int n = 0;
+    const char* p = texto;
+    while ((p = strstr(p, patron)) != NULL) { n++; p += strlen(patron); }
+    return n;
+}
+
+static void test_memoria_log_obligatorio_lectura_escritura(void) {
+    const char* path_off = "/tmp/test_log_rw.dat";
+    const char* path_log = "test_placa_sso41.log";
+    unlink(path_off);
+    unlink(path_log);
+
+    t_log* logger_original = placa_logger;
+    placa_logger = log_create((char*)path_log, "TEST_SSO41", 0, LOG_LEVEL_INFO);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(placa_logger);
+
+    CU_ASSERT_TRUE_FATAL(offload_inicializar(path_off, 1024, 64, 0));
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(256, 64));
+    memoria_usuario_set_retardo_memoria(0);
+    CU_ASSERT_TRUE(memoria_registrar_job(7));
+    CU_ASSERT_EQUAL(memoria_asignar_espacio(7, 64), 0);
+    CU_ASSERT_TRUE(memoria_cargar_pagina(7, 0));
+
+    // Limpiar log previo (Subida a Memoria, etc.)
+    log_destroy(placa_logger);
+    unlink(path_log);
+    placa_logger = log_create((char*)path_log, "TEST_SSO41", 0, LOG_LEVEL_INFO);
+
+    const char datos[10] = "ABCDEFGHI";
+    char buf[16] = {0};
+    CU_ASSERT_TRUE(memoria_escribir_fisica(7, 16, 10, datos));
+    CU_ASSERT_TRUE(memoria_leer_fisica(7, 16, 10, buf));
+    CU_ASSERT_STRING_EQUAL(buf, datos);
+    CU_ASSERT_TRUE(memoria_escribir_fisica(7, 20, 0, NULL));
+    CU_ASSERT_TRUE(memoria_leer_fisica(7, 20, 0, NULL));
+
+    log_destroy(placa_logger);
+    placa_logger = logger_original;
+
+    FILE* f = fopen(path_log, "r");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(f);
+    char contenido[4096] = {0};
+    size_t leidos = fread(contenido, 1, sizeof(contenido) - 1, f);
+    fclose(f);
+    CU_ASSERT_TRUE(leidos > 0);
+
+    CU_ASSERT_EQUAL(contar_ocurrencias(contenido,
+        "## JID: 7 - Acción: Escritura - Dirección Física: 16 - Tamaño: 10\n"), 1);
+    CU_ASSERT_EQUAL(contar_ocurrencias(contenido,
+        "## JID: 7 - Acción: Lectura - Dirección Física: 16 - Tamaño: 10\n"), 1);
+    CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "Acción:"), 2);
+    CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "Tamaño: 0"), 0);
+    CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "[INFO]"), 2);
+
+    memoria_usuario_destruir();
+    offload_destruir();
+    unlink(path_off);
+    unlink(path_log);
+}
+
 static void test_memoria_deslockeo_paginas(void) {
     const char* path_off = "/tmp/test_deslock.dat";
     unlink(path_off);
@@ -891,6 +952,7 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_memoria_reemplazo_clock_m", test_memoria_reemplazo_clock_m)) ||
         (NULL == CU_add_test(suite, "test_placa_socket_obtener_marco_y_cargar_pagina", test_placa_socket_obtener_marco_y_cargar_pagina)) ||
         (NULL == CU_add_test(suite, "test_memoria_lectura_y_escritura_fisica", test_memoria_lectura_y_escritura_fisica)) ||
+        (NULL == CU_add_test(suite, "test_memoria_log_obligatorio_lectura_escritura", test_memoria_log_obligatorio_lectura_escritura)) ||
         (NULL == CU_add_test(suite, "test_memoria_deslockeo_paginas", test_memoria_deslockeo_paginas)) ||
         (NULL == CU_add_test(suite, "test_placa_socket_leer_escribir_y_deslockeo", test_placa_socket_leer_escribir_y_deslockeo))) {
         CU_cleanup_registry();

@@ -643,8 +643,8 @@ bool memoria_leer_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio, vo
     pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
     pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
 
-    if (placa_logger != NULL) {
-        log_info(placa_logger, "## JID: %u - Lectura - Dirección Física: %u - Tamaño: %u",
+    if (placa_logger != NULL && tamanio > 0) {
+        log_info(placa_logger, "## JID: %u - Acción: Lectura - Dirección Física: %u - Tamaño: %u",
                  jid, dir_fisica, tamanio);
     }
 
@@ -696,8 +696,8 @@ bool memoria_escribir_fisica(uint32_t jid, uint32_t dir_fisica, uint32_t tamanio
     pthread_mutex_unlock(&memoria_usuario.mutex_memoria);
     pthread_mutex_unlock(&memoria_usuario.mutex_tablas);
 
-    if (placa_logger != NULL) {
-        log_info(placa_logger, "## JID: %u - Escritura - Dirección Física: %u - Tamaño: %u",
+    if (placa_logger != NULL && tamanio > 0) {
+        log_info(placa_logger, "## JID: %u - Acción: Escritura - Dirección Física: %u - Tamaño: %u",
                  jid, dir_fisica, tamanio);
     }
 
