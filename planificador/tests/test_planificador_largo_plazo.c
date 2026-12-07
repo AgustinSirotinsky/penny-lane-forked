@@ -19,6 +19,9 @@ int GRADO_MULTIPROGRAMACION = 4;
 double ESTIMACION_INICIAL = 10000.0;
 int socket_placa = -1;
 int socket_storage = -1;
+double HRRN_ALFA = 0.5;
+pthread_mutex_t mutex_socket_placa = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mutex_socket_storage = PTHREAD_MUTEX_INITIALIZER;
 
 // --- Tests de Largo Plazo (SSO-10) ---
 
