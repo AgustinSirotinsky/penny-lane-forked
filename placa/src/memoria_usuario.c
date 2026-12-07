@@ -905,6 +905,10 @@ uint32_t memoria_marcos_totales(void) {
     return memoria_usuario.cant_marcos;
 }
 
+uint32_t memoria_usuario_get_tam_pagina(void) {
+    return memoria_usuario.tam_pagina;
+}
+
 uint32_t memoria_cantidad_jobs(void) {
     if (!memoria_usuario.inicializada) return 0;
     pthread_mutex_lock(&memoria_usuario.mutex_tablas);

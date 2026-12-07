@@ -875,6 +875,135 @@ static void test_syscall_delete_checkpoint_y_desalojo(void) {
     close(sv_planif[1]);
 }
 
+// --- Tests para SSO-45 (Obtener TAM_PAGINA desde Placa) y SSO-46 (Interrupciones tardías) ---
+
+static void* mock_placa_tam_pagina_server(void* arg) {
+    int sock = *(int*)arg;
+    while (1) {
+        int cod_op = 0;
+        if (recv(sock, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
+            break;
+        }
+        if (cod_op == PLACA_OBTENER_TAM_PAGINA) {
+            t_buffer* buf = recibir_buffer(sock);
+            if (buf != NULL) eliminar_buffer(buf);
+            enviar_placa_respuesta_tam_pagina(sock, 256);
+            continue;
+        }
+    }
+    return NULL;
+}
+
+static void test_sso45_obtener_tam_pagina_desde_placa(void) {
+    int sv[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    pthread_t th;
+    pthread_create(&th, NULL, mock_placa_tam_pagina_server, &sv[0]);
+
+    // Valor inicial de fallback
+    core_set_tam_pagina(64);
+    CU_ASSERT_EQUAL(core_get_tam_pagina(), 64);
+
+    // Consulta dinámica a Placa -> debe actualizar a 256
+    CU_ASSERT_TRUE(core_solicitar_tam_pagina_placa(sv[1], test_logger));
+    CU_ASSERT_EQUAL(core_get_tam_pagina(), 256);
+
+    // Con socket inválido debe fallar sin romper el valor vigente
+    CU_ASSERT_FALSE(core_solicitar_tam_pagina_placa(-1, test_logger));
+    CU_ASSERT_EQUAL(core_get_tam_pagina(), 256);
+
+    close(sv[1]);
+    pthread_join(th, NULL);
+    close(sv[0]);
+
+    // Restaurar valor por defecto para el resto de tests
+    core_set_tam_pagina(64);
+}
+
+static void test_sso46_drenar_interrupcion_tardia_y_validar_jid(void) {
+    // 1. Drenado previo a despacho: una INTERRUPCION tardía encolada antes de un DESPACHO_JOB
+    //    debe descartarse sin tocar el DESPACHO_JOB ni desalojar al nuevo Job.
+    int sv_placa[2];
+    int sv_planif[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_placa), 0);
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_planif), 0);
+
+    const char* script[] = {
+        "SET AX 7",
+        "SUM AX 3",
+        "EXIT"
+    };
+    t_mock_placa_args args = {
+        .socket = sv_placa[0],
+        .script = script,
+        .lineas = sizeof(script) / sizeof(script[0])
+    };
+    pthread_t th_placa;
+    pthread_create(&th_placa, NULL, mock_placa_server, &args);
+
+    t_contexto_ejecucion ctx_nuevo;
+    memset(&ctx_nuevo, 0, sizeof(ctx_nuevo));
+    ctx_nuevo.jid = 20;
+    ctx_nuevo.registros.pc = 0;
+
+    // Encolar interrupción tardía del Job 10 seguida del despacho del Job 20
+    enviar_interrupcion(sv_planif[0], 10);
+    enviar_despacho_job(sv_planif[0], &ctx_nuevo);
+
+    core_drenar_interrupciones_pendientes(sv_planif[1], test_logger);
+
+    // El DESPACHO_JOB debe permanecer intacto en el socket
+    int cod_op = 0;
+    CU_ASSERT_EQUAL(recv(sv_planif[1], &cod_op, sizeof(int), MSG_WAITALL), (ssize_t)sizeof(int));
+    CU_ASSERT_EQUAL(cod_op, DESPACHO_JOB);
+    t_buffer* buf_desp = recibir_buffer(sv_planif[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf_desp);
+    t_contexto_ejecucion* ctx_rec = deserializar_contexto(buf_desp->stream);
+    eliminar_buffer(buf_desp);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(ctx_rec);
+    CU_ASSERT_EQUAL(ctx_rec->jid, 20);
+
+    // Ejecutar Job 20: debe completar todas sus instrucciones con MOTIVO_EXIT
+    t_motivo_desalojo motivo = core_ejecutar_ciclo_instruccion(ctx_rec, sv_planif[1], sv_placa[1], test_logger);
+    CU_ASSERT_EQUAL(motivo, MOTIVO_EXIT);
+    CU_ASSERT_EQUAL(ctx_rec->registros.ax, 10);
+    CU_ASSERT_EQUAL(ctx_rec->registros.pc, 2);
+    contexto_destroy(ctx_rec);
+
+    // 2. Validación de JID en check_interrupt: una INTERRUPCION tardía de otro JID (10)
+    //    que llega durante la ejecución del Job 21 debe descartarse sin interrumpir.
+    t_contexto_ejecucion ctx21;
+    memset(&ctx21, 0, sizeof(ctx21));
+    ctx21.jid = 21;
+    ctx21.registros.pc = 0;
+
+    enviar_interrupcion(sv_planif[0], 10);
+    motivo = core_ejecutar_ciclo_instruccion(&ctx21, sv_planif[1], sv_placa[1], test_logger);
+    CU_ASSERT_EQUAL(motivo, MOTIVO_EXIT);
+    CU_ASSERT_EQUAL(ctx21.registros.ax, 10);
+    CU_ASSERT_EQUAL(ctx21.registros.pc, 2);
+
+    // 3. Validación positiva: una INTERRUPCION cuyo JID coincide con el Job actual (22)
+    //    sí debe desalojarlo con MOTIVO_QUANTUM tras la primera instrucción.
+    t_contexto_ejecucion ctx22;
+    memset(&ctx22, 0, sizeof(ctx22));
+    ctx22.jid = 22;
+    ctx22.registros.pc = 0;
+
+    enviar_interrupcion(sv_planif[0], 22);
+    motivo = core_ejecutar_ciclo_instruccion(&ctx22, sv_planif[1], sv_placa[1], test_logger);
+    CU_ASSERT_EQUAL(motivo, MOTIVO_QUANTUM);
+    CU_ASSERT_EQUAL(ctx22.registros.ax, 7);
+    CU_ASSERT_EQUAL(ctx22.registros.pc, 1);
+
+    close(sv_placa[1]);
+    pthread_join(th_placa, NULL);
+    close(sv_placa[0]);
+    close(sv_planif[0]);
+    close(sv_planif[1]);
+}
+
 int main(void) {
     test_logger = log_create("test_core.log", "TEST_CORE", 0, LOG_LEVEL_DEBUG);
 
@@ -900,7 +1029,9 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_mmu_instruccion_forward_training", test_mmu_instruccion_forward_training)) ||
         (NULL == CU_add_test(suite, "test_syscall_save_checkpoint_y_desalojo", test_syscall_save_checkpoint_y_desalojo)) ||
         (NULL == CU_add_test(suite, "test_syscall_load_checkpoint_y_desalojo", test_syscall_load_checkpoint_y_desalojo)) ||
-        (NULL == CU_add_test(suite, "test_syscall_delete_checkpoint_y_desalojo", test_syscall_delete_checkpoint_y_desalojo))) {
+        (NULL == CU_add_test(suite, "test_syscall_delete_checkpoint_y_desalojo", test_syscall_delete_checkpoint_y_desalojo)) ||
+        (NULL == CU_add_test(suite, "test_sso45_obtener_tam_pagina_desde_placa", test_sso45_obtener_tam_pagina_desde_placa)) ||
+        (NULL == CU_add_test(suite, "test_sso46_drenar_interrupcion_tardia_y_validar_jid", test_sso46_drenar_interrupcion_tardia_y_validar_jid))) {
         CU_cleanup_registry();
         log_destroy(test_logger);
         return CU_get_error();

@@ -221,6 +221,40 @@ int conectar_a_placa(t_config* config, t_log* logger) {
     return socket_placa;
 }
 
+bool core_solicitar_tam_pagina_placa(int socket_placa, t_log* logger) {
+    if (socket_placa < 0) {
+        return false;
+    }
+
+    enviar_placa_obtener_tam_pagina(socket_placa);
+
+    int cod_op = 0;
+    if (recv(socket_placa, &cod_op, sizeof(int), MSG_WAITALL) != (ssize_t)sizeof(int) ||
+        cod_op != PLACA_RESPUESTA_TAM_PAGINA) {
+        log_warning(logger, "No se recibió respuesta válida de Placa al consultar TAM_PAGINA (op: %d)", cod_op);
+        return false;
+    }
+
+    t_buffer* buffer = recibir_buffer(socket_placa);
+    if (buffer == NULL) {
+        log_warning(logger, "Buffer nulo recibido de Placa al consultar TAM_PAGINA");
+        return false;
+    }
+
+    uint32_t tam_pagina = 0;
+    bool ok = deserializar_placa_respuesta_tam_pagina(buffer->stream, (uint32_t)buffer->size, &tam_pagina);
+    eliminar_buffer(buffer);
+
+    if (!ok || tam_pagina == 0) {
+        log_warning(logger, "Tamaño de página inválido recibido desde Placa (%u)", tam_pagina);
+        return false;
+    }
+
+    core_set_tam_pagina(tam_pagina);
+    log_info(logger, "## Tamaño de página recibido desde Placa: %u", tam_pagina);
+    return true;
+}
+
 void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger) {
     char mensaje[128];
     snprintf(mensaje, sizeof(mensaje), "hola desde Core ID %s", id_core);
@@ -725,6 +759,38 @@ void core_set_interrupcion_pendiente(bool pendiente) {
     interrupcion_pendiente_flag = pendiente;
 }
 
+void core_drenar_interrupciones_pendientes(int socket_planificador, t_log* logger) {
+    if (socket_planificador < 0) {
+        return;
+    }
+
+    while (1) {
+        int cod_op = 0;
+        ssize_t bytes = recv(socket_planificador, &cod_op, sizeof(int), MSG_DONTWAIT | MSG_PEEK);
+        if (bytes != (ssize_t)sizeof(int) || cod_op != INTERRUPCION) {
+            break;
+        }
+
+        if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) != (ssize_t)sizeof(int)) {
+            break;
+        }
+
+        t_buffer* buf = recibir_buffer(socket_planificador);
+        uint32_t jid_interrumpido = 0;
+        bool tiene_jid = false;
+        if (buf != NULL) {
+            tiene_jid = deserializar_interrupcion(buf->stream, (uint32_t)buf->size, &jid_interrumpido);
+            eliminar_buffer(buf);
+        }
+
+        if (tiene_jid) {
+            log_info(logger, "## Interrupción tardía descartada (JID: %u)", jid_interrumpido);
+        } else {
+            log_info(logger, "## Interrupción tardía descartada");
+        }
+    }
+}
+
 bool core_hay_interrupcion(int socket_planificador, t_log* logger) {
     if (interrupcion_pendiente_flag) {
         interrupcion_pendiente_flag = false;
@@ -732,14 +798,16 @@ bool core_hay_interrupcion(int socket_planificador, t_log* logger) {
         return true;
     }
 
-    if (socket_planificador <= 0) {
+    if (socket_planificador < 0) {
         return false;
     }
 
     int cod_op = 0;
     ssize_t bytes = recv(socket_planificador, &cod_op, sizeof(int), MSG_DONTWAIT | MSG_PEEK);
     if (bytes == (ssize_t)sizeof(int) && cod_op == INTERRUPCION) {
-        recv(socket_planificador, &cod_op, sizeof(int), 0);
+        if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) != (ssize_t)sizeof(int)) {
+            return false;
+        }
         t_buffer* buf = recibir_buffer(socket_planificador);
         if (buf != NULL) {
             eliminar_buffer(buf);
@@ -749,6 +817,47 @@ bool core_hay_interrupcion(int socket_planificador, t_log* logger) {
     }
 
     return false;
+}
+
+bool core_hay_interrupcion_para_job(int socket_planificador, uint32_t jid_actual, t_log* logger) {
+    if (interrupcion_pendiente_flag) {
+        interrupcion_pendiente_flag = false;
+        log_info(logger, "## Interrupción recibida");
+        return true;
+    }
+
+    if (socket_planificador < 0) {
+        return false;
+    }
+
+    while (1) {
+        int cod_op = 0;
+        ssize_t bytes = recv(socket_planificador, &cod_op, sizeof(int), MSG_DONTWAIT | MSG_PEEK);
+        if (bytes != (ssize_t)sizeof(int) || cod_op != INTERRUPCION) {
+            return false;
+        }
+
+        if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) != (ssize_t)sizeof(int)) {
+            return false;
+        }
+
+        t_buffer* buf = recibir_buffer(socket_planificador);
+        uint32_t jid_interrumpido = 0;
+        bool tiene_jid = false;
+        if (buf != NULL) {
+            tiene_jid = deserializar_interrupcion(buf->stream, (uint32_t)buf->size, &jid_interrumpido);
+            eliminar_buffer(buf);
+        }
+
+        if (tiene_jid && jid_interrumpido != jid_actual) {
+            log_info(logger, "## Interrupción tardía descartada (JID recibido: %u, JID actual: %u)",
+                     jid_interrumpido, jid_actual);
+            continue;
+        }
+
+        log_info(logger, "## Interrupción recibida");
+        return true;
+    }
 }
 
 // --- Ciclo de Instrucción Completo ---
@@ -818,7 +927,7 @@ t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto
         }
 
         // e. CHECK INTERRUPT
-        if (core_hay_interrupcion(socket_planificador, logger)) {
+        if (core_hay_interrupcion_para_job(socket_planificador, contexto->jid, logger)) {
             motivo = MOTIVO_QUANTUM;
             mmu_deslockear_paginas(contexto->jid, socket_placa, logger);
             break;

@@ -25,6 +25,7 @@ t_log* iniciar_core_logger(char* id_core, char* log_level);
 // --- Conexiones de Red ---
 int conectar_a_planificador(t_config* config, t_log* logger);
 int conectar_a_placa(t_config* config, t_log* logger);
+bool core_solicitar_tam_pagina_placa(int socket_placa, t_log* logger);
 void enviar_paquete_prueba(int socket_destino, char* id_core, char* nombre_destino, t_log* logger);
 
 // --- Registros y Operandos ---
@@ -56,7 +57,9 @@ t_core_resultado_instruccion core_ejecutar_instruccion_mmu(t_contexto_ejecucion*
 
 // --- Interrupciones ---
 void core_set_interrupcion_pendiente(bool pendiente);
+void core_drenar_interrupciones_pendientes(int socket_planificador, t_log* logger);
 bool core_hay_interrupcion(int socket_planificador, t_log* logger);
+bool core_hay_interrupcion_para_job(int socket_planificador, uint32_t jid_actual, t_log* logger);
 
 // --- Ciclo de Instrucción Completo ---
 t_motivo_desalojo core_ejecutar_ciclo_instruccion(t_contexto_ejecucion* contexto,

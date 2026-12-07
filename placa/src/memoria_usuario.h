@@ -72,6 +72,7 @@ uint32_t    memoria_obtener_puntero_clock(void);
 void        memoria_set_puntero_clock(uint32_t puntero);
 void        memoria_usuario_set_retardo_memoria(uint32_t retardo_ms);
 uint32_t    memoria_usuario_get_retardo_memoria(void);
+uint32_t    memoria_usuario_get_tam_pagina(void);
 
 // --- Asignación y Liberación Dinámica de Memoria (ALLOC / FREE) ---
 uint32_t memoria_asignar_espacio(uint32_t jid, uint32_t tamanio);

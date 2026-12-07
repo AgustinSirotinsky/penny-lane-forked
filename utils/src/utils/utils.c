@@ -142,8 +142,10 @@ void* serializar_paquete(t_paquete* paquete, int bytes) {
     desplazamiento += sizeof(int);
     memcpy(magic + desplazamiento, &(paquete->buffer->size), sizeof(int));
     desplazamiento += sizeof(int);
-    memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
-    desplazamiento += paquete->buffer->size;
+    if (paquete->buffer->size > 0 && paquete->buffer->stream != NULL) {
+        memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
+        desplazamiento += paquete->buffer->size;
+    }
 
     return magic;
 }
@@ -831,6 +833,40 @@ void enviar_placa_respuesta_deslockeo(int socket, int32_t status) {
 bool deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status) {
     uint32_t offset = 0;
     return leer_campo_int32(stream, size, &offset, status);
+}
+
+bool deserializar_interrupcion(const void* stream, uint32_t size, uint32_t* jid) {
+    uint32_t offset = 0;
+    return leer_campo_uint32(stream, size, &offset, jid);
+}
+
+void enviar_placa_obtener_tam_pagina(int socket) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_OBTENER_TAM_PAGINA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = 0;
+    paquete->buffer->stream = NULL;
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+void enviar_placa_respuesta_tam_pagina(int socket, uint32_t tam_pagina) {
+    t_paquete* paquete = malloc(sizeof(t_paquete));
+    paquete->codigo_operacion = PLACA_RESPUESTA_TAM_PAGINA;
+    paquete->buffer = malloc(sizeof(t_buffer));
+    paquete->buffer->size = sizeof(uint32_t);
+    paquete->buffer->stream = malloc(sizeof(uint32_t));
+
+    memcpy(paquete->buffer->stream, &tam_pagina, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
+}
+
+bool deserializar_placa_respuesta_tam_pagina(const void* stream, uint32_t size, uint32_t* tam_pagina) {
+    uint32_t offset = 0;
+    return leer_campo_uint32(stream, size, &offset, tam_pagina);
 }
 
 void enviar_placa_finalizar_job(int socket, uint32_t jid) {

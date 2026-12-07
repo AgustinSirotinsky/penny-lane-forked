@@ -923,6 +923,39 @@ static void test_placa_socket_leer_escribir_y_deslockeo(void) {
     unlink(path_off);
 }
 
+static void test_placa_socket_obtener_tam_pagina(void) {
+    CU_ASSERT_TRUE_FATAL(memoria_usuario_inicializar(2048, 128));
+
+    int sv[2];
+    CU_ASSERT_EQUAL_FATAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    t_cliente_placa* cliente = malloc(sizeof(t_cliente_placa));
+    cliente->socket = sv[0];
+    cliente->modulo = CORE;
+    strcpy(cliente->nombre, "CORE_TAMPAG_TEST");
+
+    pthread_t hilo_cliente;
+    pthread_create(&hilo_cliente, NULL, atender_cliente, cliente);
+
+    enviar_placa_obtener_tam_pagina(sv[1]);
+
+    int cod_op = 0;
+    CU_ASSERT_EQUAL(recv(sv[1], &cod_op, sizeof(int), MSG_WAITALL), (ssize_t)sizeof(int));
+    CU_ASSERT_EQUAL(cod_op, PLACA_RESPUESTA_TAM_PAGINA);
+
+    t_buffer* buf = recibir_buffer(sv[1]);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(buf);
+    uint32_t tam_pagina = 0;
+    CU_ASSERT_TRUE(deserializar_placa_respuesta_tam_pagina(buf->stream, (uint32_t)buf->size, &tam_pagina));
+    CU_ASSERT_EQUAL(tam_pagina, 128);
+    eliminar_buffer(buf);
+
+    close(sv[1]);
+    pthread_join(hilo_cliente, NULL);
+
+    memoria_usuario_destruir();
+}
+
 int main(void) {
     placa_logger = log_create("test_placa.log", "TEST_PLACA", 0, LOG_LEVEL_DEBUG);
 
@@ -954,7 +987,8 @@ int main(void) {
         (NULL == CU_add_test(suite, "test_memoria_lectura_y_escritura_fisica", test_memoria_lectura_y_escritura_fisica)) ||
         (NULL == CU_add_test(suite, "test_memoria_log_obligatorio_lectura_escritura", test_memoria_log_obligatorio_lectura_escritura)) ||
         (NULL == CU_add_test(suite, "test_memoria_deslockeo_paginas", test_memoria_deslockeo_paginas)) ||
-        (NULL == CU_add_test(suite, "test_placa_socket_leer_escribir_y_deslockeo", test_placa_socket_leer_escribir_y_deslockeo))) {
+        (NULL == CU_add_test(suite, "test_placa_socket_leer_escribir_y_deslockeo", test_placa_socket_leer_escribir_y_deslockeo)) ||
+        (NULL == CU_add_test(suite, "test_placa_socket_obtener_tam_pagina", test_placa_socket_obtener_tam_pagina))) {
         CU_cleanup_registry();
         log_destroy(placa_logger);
         return CU_get_error();

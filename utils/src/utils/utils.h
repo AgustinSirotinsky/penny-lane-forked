@@ -57,6 +57,8 @@ typedef enum {
     PLACA_RESPUESTA_ESCRIBIR,
     // PLACA_DESLOCKEO_PAGINAS,
     PLACA_RESPUESTA_DESLOCKEO,
+    PLACA_OBTENER_TAM_PAGINA,
+    PLACA_RESPUESTA_TAM_PAGINA,
     // PLACA_FINALIZAR_JOB,
 
     // Códigos de estado / control
@@ -173,6 +175,7 @@ bool    deserializar_creacion_job(const void* stream, uint32_t size, uint32_t* j
 
 // --- Interrupciones ---
 void    enviar_interrupcion(int socket_core, uint32_t jid);
+bool    deserializar_interrupcion(const void* stream, uint32_t size, uint32_t* jid);
 
 // --- Helpers de Serialización / Deserialización Primitiva ---
 void buffer_empaquetar_uint32(t_buffer* buffer, uint32_t valor);
@@ -223,6 +226,10 @@ void    enviar_placa_deslockeo_paginas(int socket, uint32_t jid);
 bool    deserializar_placa_deslockeo_paginas(const void* stream, uint32_t size, uint32_t* jid);
 void    enviar_placa_respuesta_deslockeo(int socket, int32_t status);
 bool    deserializar_placa_respuesta_deslockeo(const void* stream, uint32_t size, int32_t* status);
+
+void    enviar_placa_obtener_tam_pagina(int socket);
+void    enviar_placa_respuesta_tam_pagina(int socket, uint32_t tam_pagina);
+bool    deserializar_placa_respuesta_tam_pagina(const void* stream, uint32_t size, uint32_t* tam_pagina);
 
 // Resultado de Eliminar/Cargar un checkpoint que el Storage devuelve al Planificador
 typedef enum {

@@ -261,6 +261,19 @@ void* atender_cliente(void* arg) {
                 }
                 break;
             }
+            case PLACA_OBTENER_TAM_PAGINA: {
+                t_buffer* buffer = recibir_buffer(socket_cliente);
+                if (buffer != NULL) {
+                    eliminar_buffer(buffer);
+                }
+                uint32_t tam_pagina = memoria_usuario_get_tam_pagina();
+                if (tam_pagina == 0 && placa_config != NULL && config_has_property(placa_config, "TAM_PAGINA")) {
+                    tam_pagina = (uint32_t) config_get_int_value(placa_config, "TAM_PAGINA");
+                }
+                enviar_placa_respuesta_tam_pagina(socket_cliente, tam_pagina);
+                log_debug(placa_logger, "Enviado tamaño de página (%u) a %s", tam_pagina, cliente->nombre);
+                break;
+            }
             case PLACA_FINALIZAR_JOB: {
                 t_buffer* buffer = recibir_buffer(socket_cliente);
                 if (buffer != NULL) {

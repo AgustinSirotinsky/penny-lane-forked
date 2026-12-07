@@ -36,8 +36,16 @@ int main(int argc, char* argv[]) {
     core_set_socket_planificador(socket_planificador);
 
     int socket_placa = conectar_a_placa(config, logger);
+    if (socket_placa != -1) {
+        if (!core_solicitar_tam_pagina_placa(socket_placa, logger)) {
+            log_warning(logger, "No se pudo obtener TAM_PAGINA desde Placa; usando valor fallback: %u",
+                        core_get_tam_pagina());
+        }
+    }
 
     while (1) {
+        core_drenar_interrupciones_pendientes(socket_planificador, logger);
+
         int cod_op = 0;
         if (recv(socket_planificador, &cod_op, sizeof(int), MSG_WAITALL) <= 0) {
             log_info(logger, "Planificador desconectado. Finalizando ejecución del Core ID %s...", id_core);
@@ -60,6 +68,8 @@ int main(int argc, char* argv[]) {
                     break;
                 }
 
+                core_drenar_interrupciones_pendientes(socket_planificador, logger);
+
                 log_debug(logger, "Job %u despachado a Core ID %s (PC inicial: %u)",
                           contexto->jid, id_core, contexto->registros.pc);
 
@@ -74,7 +84,25 @@ int main(int argc, char* argv[]) {
                 } else if (motivo != MOTIVO_SYSCALL) {
                     enviar_desalojo_job(socket_planificador, contexto, motivo);
                 }
+                if (motivo != MOTIVO_QUANTUM) {
+                    core_drenar_interrupciones_pendientes(socket_planificador, logger);
+                }
                 contexto_destroy(contexto);
+                break;
+            }
+            case INTERRUPCION: {
+                t_buffer* buffer = recibir_buffer(socket_planificador);
+                uint32_t jid_interrumpido = 0;
+                bool tiene_jid = false;
+                if (buffer != NULL) {
+                    tiene_jid = deserializar_interrupcion(buffer->stream, (uint32_t)buffer->size, &jid_interrumpido);
+                    eliminar_buffer(buffer);
+                }
+                if (tiene_jid) {
+                    log_info(logger, "## Interrupción tardía descartada fuera de ejecución (JID: %u)", jid_interrumpido);
+                } else {
+                    log_info(logger, "## Interrupción tardía descartada fuera de ejecución");
+                }
                 break;
             }
             case MENSAJE: {
