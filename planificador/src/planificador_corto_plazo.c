@@ -10,8 +10,6 @@
 #include <unistd.h>
 #include <limits.h>
 
-int RR_QUANTUM = 1500;
-
 pthread_t       hilo_planificador_corto_plazo;
 t_queue*        cores_libres = NULL;
 pthread_mutex_t mutex_cores_libres;
@@ -76,44 +74,6 @@ static void devolver_job_a_ready(t_pcb* pcb) {
     pthread_mutex_unlock(&mutex_cola_ready);
     log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->jid);
     sem_post(&sem_jobs_en_ready);
-}
-
-static bool cargar_pagina_en_placa(uint32_t jid, uint32_t nro_pagina) {
-    if (socket_placa < 0) {
-        log_error(planificador_logger, "No se puede cargar página: Placa no está conectada");
-        return false;
-    }
-
-    pthread_mutex_lock(&mutex_socket_placa);
-    enviar_placa_carga_pagina(socket_placa, jid, nro_pagina);
-
-    int cod_op = 0;
-    bool cargada = false;
-    if (recv(socket_placa, &cod_op, sizeof(cod_op), MSG_WAITALL) != (ssize_t)sizeof(cod_op)) {
-        log_error(planificador_logger, "Error al recibir respuesta de Placa al cargar JID %u página %u",
-                  jid, nro_pagina);
-    } else if (cod_op != PLACA_RESPUESTA_CARGA) {
-        log_error(planificador_logger, "Respuesta inesperada de Placa al cargar página: %d", cod_op);
-    } else {
-        t_buffer* buffer = recibir_buffer(socket_placa);
-        if (buffer == NULL) {
-            log_error(planificador_logger, "Respuesta vacía de Placa al cargar JID %u página %u",
-                      jid, nro_pagina);
-        } else {
-            int32_t status = OPERACION_ERROR;
-            if (deserializar_placa_respuesta_carga(buffer->stream, (uint32_t)buffer->size, &status) &&
-                status == OPERACION_OK) {
-                cargada = true;
-            } else {
-                log_error(planificador_logger, "Placa no pudo cargar JID %u página %u",
-                          jid, nro_pagina);
-            }
-            eliminar_buffer(buffer);
-        }
-    }
-
-    pthread_mutex_unlock(&mutex_socket_placa);
-    return cargada;
 }
 
 static bool deslockear_paginas_en_placa(uint32_t jid) {

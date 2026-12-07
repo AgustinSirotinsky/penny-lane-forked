@@ -151,6 +151,7 @@ static void ejecutar_comando(char* linea) {
 }
 
 void* atender_consola(void* arg) {
+    (void)arg;
     char* linea;
     while ((linea = readline("storage> ")) != NULL) {
         string_trim(&linea);
