@@ -10,7 +10,8 @@
 #include <unistd.h>
 #include <limits.h>
 
-int RR_QUANTUM = 1500;
+//int RR_QUANTUM = 1500; (ya esta definida en el main.c)
+
 pthread_t       hilo_planificador_corto_plazo;
 t_queue*        cores_libres = NULL;
 pthread_mutex_t mutex_cores_libres;
