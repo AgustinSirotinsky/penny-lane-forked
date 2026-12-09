@@ -502,6 +502,15 @@ static bool leer_campo_int32(const void* stream, uint32_t size, uint32_t* offset
 
 // --- Protocolo Placa ---
 
+// Helper interno: lee [a][b] cuando el pedido llega en formato plano (8 bytes justos).
+// Va antes que leer_campo_uint32, que con un primer campo == 4 lo confunde con el prefijo de agregar_a_paquete.
+static bool leer_dos_uint32_planos(const void* stream, uint32_t size, uint32_t* a, uint32_t* b) {
+    if (stream == NULL || a == NULL || b == NULL || size != 2 * sizeof(uint32_t)) return false;
+    memcpy(a, stream, sizeof(uint32_t));
+    memcpy(b, (const char*)stream + sizeof(uint32_t), sizeof(uint32_t));
+    return true;
+}
+
 void enviar_placa_asignar_espacio(int socket, uint32_t jid, uint32_t tamanio) {
     t_paquete* paquete = malloc(sizeof(t_paquete));
     paquete->codigo_operacion = PLACA_ASIGNAR_ESPACIO;
@@ -517,6 +526,8 @@ void enviar_placa_asignar_espacio(int socket, uint32_t jid, uint32_t tamanio) {
 }
 
 bool deserializar_placa_asignar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* tamanio) {
+    if (leer_dos_uint32_planos(stream, size, jid, tamanio)) return true;
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, tamanio)) return false;
@@ -556,6 +567,8 @@ void enviar_placa_liberar_espacio(int socket, uint32_t jid, uint32_t direccion_l
 }
 
 bool deserializar_placa_liberar_espacio(const void* stream, uint32_t size, uint32_t* jid, uint32_t* direccion_logica) {
+    if (leer_dos_uint32_planos(stream, size, jid, direccion_logica)) return true;
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, direccion_logica)) return false;
@@ -595,6 +608,8 @@ void enviar_placa_obtener_marco(int socket, uint32_t jid, uint32_t nro_pagina) {
 }
 
 bool deserializar_placa_obtener_marco(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina) {
+    if (leer_dos_uint32_planos(stream, size, jid, nro_pagina)) return true;
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, nro_pagina)) return false;
@@ -634,6 +649,8 @@ void enviar_placa_carga_pagina(int socket, uint32_t jid, uint32_t nro_pagina) {
 }
 
 bool deserializar_placa_carga_pagina(const void* stream, uint32_t size, uint32_t* jid, uint32_t* nro_pagina) {
+    if (leer_dos_uint32_planos(stream, size, jid, nro_pagina)) return true;
+
     uint32_t offset = 0;
     if (!leer_campo_uint32(stream, size, &offset, jid)) return false;
     if (!leer_campo_uint32(stream, size, &offset, nro_pagina)) return false;
