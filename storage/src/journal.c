@@ -211,7 +211,6 @@ bool journal_escribir_asiento(t_asiento* a) {
 
     if (ok) {
         log_info(journal_logger, "## Nueva marca en asiento: %u: - COMMIT", a->id);
-        log_info(journal_logger, "## Nueva marca en asiento: %u: - COMMIT", a->id);
     } else {
         log_error(journal_logger, "journal: error al escribir el asiento %u (%s)",
                   a->id, strerror(errno));
