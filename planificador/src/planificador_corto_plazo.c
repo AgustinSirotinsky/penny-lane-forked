@@ -609,7 +609,7 @@ static bool solicitar_operacion_storage(op_code op, const char* nombre_chk, uint
 
     if (op == STORAGE_GUARDAR_CHECKPOINT) {
         ok = deserializar_storage_respuesta_guardar(buf->stream, (uint32_t)buf->size, &status) &&
-             status == STORAGE_OK;
+     status == OPERACION_OK;
     } else if (op == STORAGE_CARGAR_CHECKPOINT) {
         void* contenido_recibido = NULL;
         uint32_t tamanio_recibido = 0;
