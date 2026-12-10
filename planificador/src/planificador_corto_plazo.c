@@ -1589,7 +1589,6 @@ void* rutina_atencion_core(void* arg) {
                     ? ejecutar_label(pcb->jid, rangos, cant_rangos, tamanio)
                     : ejecutar_report(pcb->jid, rangos, cant_rangos, tamanio));
 
-            finalizar_turno_servicio(servicio);
             deslockear_paginas_en_placa(pcb->jid);
 
             pthread_mutex_lock(&mutex_cola_blocked);
@@ -1610,6 +1609,7 @@ void* rutina_atencion_core(void* arg) {
                 log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
                 sem_post(&sem_jobs_en_ready);
             }
+            finalizar_turno_servicio(servicio);
             free(nombre);
             free(rangos);
             return NULL;
