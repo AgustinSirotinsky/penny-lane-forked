@@ -497,7 +497,7 @@ static bool ejecutar_report(uint32_t jid,
         return false;
     }
 
-    bool ok = fprintf(archivo, "JID %u: %s\n", jid, hex_reporte) >= 0;
+    bool ok = fprintf(archivo, "## (%u) - %s\n", jid, hex_reporte) >= 0;
         if (fclose(archivo) != 0) ok = false;
 
         if (ok) {
@@ -1156,7 +1156,7 @@ t_pcb* seleccionar_siguiente_job_ready(void) {
         double ratio = calcular_ratio_hrrn(elegido, tiempo_actual);
 
         log_info(planificador_logger,
-                "## (%u) Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
+		"## (%u) - Prioridad HRRN calculada: %.4f - Estimación próxima ráfaga: %.4f",
                  elegido->jid, ratio, elegido->estimacion_rafaga);
 
         pthread_mutex_unlock(&mutex_cola_ready);
@@ -1513,7 +1513,7 @@ void* rutina_atencion_core(void* arg) {
             queue_push(cola_blocked, pcb);
             pthread_mutex_unlock(&mutex_cola_blocked);
 
-            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCKED", pcb->jid);
+            log_info(planificador_logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->jid);
 
             if (es_checkpoint) {
                 const char* nombre_chk_syscall = tipo == SYSCALL_TIPO_SAVE_CHECKPOINT ? "SAVE_CHECKPOINT"
@@ -1561,7 +1561,7 @@ void* rutina_atencion_core(void* arg) {
                     pthread_mutex_lock(&mutex_cola_ready);
                     queue_push(cola_ready, pcb);
                     pthread_mutex_unlock(&mutex_cola_ready);
-                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+                    log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
                     sem_post(&sem_jobs_en_ready);
                 }
 
@@ -1607,7 +1607,7 @@ void* rutina_atencion_core(void* arg) {
                 pthread_mutex_lock(&mutex_cola_ready);
                 queue_push(cola_ready, pcb);
                 pthread_mutex_unlock(&mutex_cola_ready);
-                log_info(planificador_logger, "## (%u) Pasa del estado BLOCKED al estado READY", pcb->jid);
+                log_info(planificador_logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->jid);
                 sem_post(&sem_jobs_en_ready);
             }
             free(nombre);

@@ -771,9 +771,9 @@ static void test_memoria_log_obligatorio_lectura_escritura(void) {
     CU_ASSERT_TRUE(leidos > 0);
 
     CU_ASSERT_EQUAL(contar_ocurrencias(contenido,
-        "## JID: 7 - Acción: Escritura - Dirección Física: 16 - Tamaño: 10\n"), 1);
+        "## JID: 7 - Escritura - Dirección Física: 16 - Tamaño: 10\n"), 1);
     CU_ASSERT_EQUAL(contar_ocurrencias(contenido,
-        "## JID: 7 - Acción: Lectura - Dirección Física: 16 - Tamaño: 10\n"), 1);
+        "## JID: 7 - Lectura - Dirección Física: 16 - Tamaño: 10\n"), 1);
     CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "Acción:"), 2);
     CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "Tamaño: 0"), 0);
     CU_ASSERT_EQUAL(contar_ocurrencias(contenido, "[INFO]"), 2);
