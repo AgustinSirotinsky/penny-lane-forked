@@ -1417,6 +1417,10 @@ void* rutina_atencion_core(void* arg) {
             list_remove_element(cola_exec->elements, pcb);
             pthread_mutex_unlock(&mutex_cola_exec);
 
+            // El Core se cayó a mitad de un ciclo: sus páginas siguen lockeadas en la Placa.
+            // Se deslockean antes de pasarlo a READY, así no pisa el lockeo del próximo Core que lo tome.
+            deslockear_paginas_en_placa(pcb->jid);
+
             pcb->estado = ESTADO_READY;
             pcb->tiempo_llegada_ready = obtener_timestamp_actual_ms();
 
@@ -1431,7 +1435,6 @@ void* rutina_atencion_core(void* arg) {
             core_destroy(core);
             return NULL;
         }
-
         if (cod_op == MENSAJE) {
             t_buffer* buf = recibir_buffer(core->socket);
             if (buf != NULL) {
