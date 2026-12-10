@@ -41,6 +41,10 @@ typedef struct {
 bool journal_iniciar(uint32_t tam_bloque, t_config* config, t_log* logger);
 void journal_destroy(void);
 
+// Borra el journal de PATH_STORAGE (si existe). Se usa al formatear el volumen: sus asientos
+// describen el volumen anterior y no se deben re-aplicar. Se llama antes de journal_iniciar.
+bool journal_descartar(t_config* config, t_log* logger);
+
 // Asientos
 t_asiento* asiento_crear(void);
 void       asiento_destroy(t_asiento* asiento);

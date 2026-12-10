@@ -58,15 +58,33 @@ static bool termina_cortado(const char* path) {
 static bool persistir_journal(void) {
     return fflush(journal_file) == 0 && fsync(fileno(journal_file)) == 0;
 }
+
+// Helper interno: ruta del journal dentro de PATH_STORAGE (se devuelve con malloc).
+static char* armar_path_journal(t_config* config) {
+    char* path_storage = config_get_string_value(config, "PATH_STORAGE");
+    bool termina_en_barra = string_ends_with(path_storage, "/");
+    return string_from_format("%s%sjournal.log", path_storage, termina_en_barra ? "" : "/");
+}
+
+bool journal_descartar(t_config* config, t_log* logger) {
+    char* path = armar_path_journal(config);
+    bool ok = true;
+    if (remove(path) == 0) {
+        log_info(logger, "## Journal del volumen anterior descartado: %s", path);
+    } else if (errno != ENOENT) {
+        log_error(logger, "journal: no se pudo borrar %s (%s)", path, strerror(errno));
+        ok = false;
+    }
+    free(path);
+    return ok;
+}
  
 bool journal_iniciar(uint32_t tam_bloque, t_config* config, t_log* logger) {
     journal_logger = logger;
     journal_tam_bloque = tam_bloque;
     journal_retardo_commit = (uint32_t) config_get_int_value(config, "RETARDO_COMMIT");
  
-    char* path_storage = config_get_string_value(config, "PATH_STORAGE");
-    bool termina_en_barra = string_ends_with(path_storage, "/");
-    journal_path = string_from_format("%s%sjournal.log", path_storage, termina_en_barra ? "" : "/");
+    journal_path = armar_path_journal(config);
 
     // Los IDs continúan desde el mayor ya registrado en el journal
     siguiente_id = mayor_id_en_journal(journal_path) + 1;

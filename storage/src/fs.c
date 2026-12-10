@@ -235,11 +235,11 @@ static t_estado_volumen estado_volumen(t_filesystem* fs) {
     return VOLUMEN_VALIDO;
 }
 
-// Compara el superbloque del volumen existente con los valores del config. Si no coinciden, loguea los datos del volumen y los valores a poner en el config
+// Compara el superbloque del volumen existente con los valores del config. Si no coinciden, loguea las diferencias
 static bool superbloque_coincide_con_config(t_filesystem* fs) {
     t_superbloque sb;
     if (!fs_leer_superbloque(fs, &sb)) {
-        log_error(fs->logger, "fs: no se pudo leer el superbloque de %s", fs->path_volumen);
+        log_warning(fs->logger, "fs: no se pudo leer el superbloque de %s", fs->path_volumen);
         return false;
     }
 
@@ -249,19 +249,26 @@ static bool superbloque_coincide_con_config(t_filesystem* fs) {
         return true;
     }
 
-    log_error(fs->logger, "fs: el volumen %s no coincide con el archivo de configuración",
-              fs->path_volumen);
-    log_error(fs->logger, "fs:   TAM_BLOQUE         -> volumen: %u | config: %u",
-              sb.tam_bloque, fs->tam_bloque);
-    log_error(fs->logger, "fs:   CANT_BLOQUES       -> volumen: %u | config: %u",
-              sb.cant_bloques, fs->cant_bloques);
-    log_error(fs->logger, "fs:   BLOQUES_DIRECTORIO -> volumen: %u | config: %u",
-              sb.bloques_directorio, fs->bloques_directorio);
-    log_error(fs->logger, "fs: modificar el config con TAM_BLOQUE=%u, CANT_BLOQUES=%u, "
-              "BLOQUES_DIRECTORIO=%u y volver a ejecutar "
-              "(o borrar %s para formatear uno nuevo, perdiendo los checkpoints)",
-              sb.tam_bloque, sb.cant_bloques, sb.bloques_directorio, fs->path_volumen);
+    log_warning(fs->logger, "fs: el volumen %s no coincide con el archivo de configuración",
+                fs->path_volumen);
+    log_warning(fs->logger, "fs:   TAM_BLOQUE         -> volumen: %u | config: %u",
+                sb.tam_bloque, fs->tam_bloque);
+    log_warning(fs->logger, "fs:   CANT_BLOQUES       -> volumen: %u | config: %u",
+                sb.cant_bloques, fs->cant_bloques);
+    log_warning(fs->logger, "fs:   BLOQUES_DIRECTORIO -> volumen: %u | config: %u",
+                sb.bloques_directorio, fs->bloques_directorio);
     return false;
+}
+
+// Helper interno: deja el archivo del volumen con el tamaño del config y todo en ceros, listo para formatear.
+static bool dimensionar_volumen(t_filesystem* fs) {
+    int fd = fileno(fs->archivo);
+    if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t) fs->tam_volumen) != 0) {
+        log_error(fs->logger, "fs: no se pudo dimensionar el volumen a %zu bytes (%s)",
+                  fs->tam_volumen, strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
@@ -289,46 +296,33 @@ t_filesystem* fs_iniciar(t_config* config, t_log* logger) {
         return NULL;
     }
 
-    if (estado == VOLUMEN_NO_EXISTE) {
-        FILE* crear = fopen(fs->path_volumen, "w+b");
-        if (crear == NULL) {
-            log_error(fs->logger, "fs: no se pudo crear el archivo del volumen %s (%s). "
-                      "¿Existe el directorio PATH_STORAGE?",
-                      fs->path_volumen, strerror(errno));
-            fs_destroy(fs);
-            return NULL;
-        }
-        fs->archivo = crear;
+    // "w+b" crea el archivo si no existe; "r+b" abre el existente sin pisarlo
+    fs->archivo = fopen(fs->path_volumen, estado == VOLUMEN_NO_EXISTE ? "w+b" : "r+b");
+    if (fs->archivo == NULL) {
+        log_error(fs->logger, "fs: no se pudo abrir el volumen %s (%s). "
+                  "¿Existe el directorio PATH_STORAGE?",
+                  fs->path_volumen, strerror(errno));
+        fs_destroy(fs);
+        return NULL;
+    }
+    // Sin buffer de stdio: cada escritura llega al kernel en el momento (sobrevive a un kill -9)
+    setvbuf(fs->archivo, NULL, _IONBF, 0);
 
-        // Pre-dimensionamos el archivo al tamaño total del volumen (todo ceros).
-        if (fseek(fs->archivo, (long) fs->tam_volumen - 1, SEEK_SET) != 0 ||
-            fputc('\0', fs->archivo) == EOF) {
-            log_error(fs->logger, "fs: no se pudo dimensionar el volumen a %zu bytes", fs->tam_volumen);
-            fs_destroy(fs);
-            return NULL;
-        }
-        fflush(fs->archivo);
-
-        if (!fs_formatear(fs)) {
-            fs_destroy(fs);
-            return NULL;
-        }
-    } else {
-        fs->archivo = fopen(fs->path_volumen, "r+b");
-        if (fs->archivo == NULL) {
-            log_error(fs->logger, "fs: no se pudo abrir el volumen existente %s (%s)",
-                      fs->path_volumen, strerror(errno));
-            fs_destroy(fs);
-            return NULL;
-        }
-	        // Sin buffer de stdio: cada escritura llega al kernel en el momento (sobrevive a un kill -9)
-        setvbuf(fs->archivo, NULL, _IONBF, 0);
-        if (!superbloque_coincide_con_config(fs)) {
-            fs_destroy(fs);
-            return NULL;
-        }
+    // Se formatea si el volumen no existe (p.26) o si existe pero no coincide con el config
+    if (estado == VOLUMEN_VALIDO && superbloque_coincide_con_config(fs)) {
         log_info(fs->logger, "## Filesystem montado desde %s (%u bloques de %u bytes)",
                  fs->path_volumen, fs->cant_bloques, fs->tam_bloque);
+        return fs;
+    }
+    if (estado == VOLUMEN_VALIDO) {
+        log_warning(fs->logger, "fs: se formatea %s con los valores del config (se pierden sus checkpoints)",
+                    fs->path_volumen);
+    }
+
+    // Los asientos del journal describen el volumen anterior: no se re-aplican sobre uno recién formateado
+    if (!journal_descartar(config, fs->logger) || !dimensionar_volumen(fs) || !fs_formatear(fs)) {
+        fs_destroy(fs);
+        return NULL;
     }
     return fs;
 }
